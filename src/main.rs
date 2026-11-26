@@ -48,6 +48,7 @@ async fn main() -> Result<()> {
             investigator,
             profile,
             mode,
+            gateway,
             agency,
             warrant,
             evidence_id,
@@ -59,6 +60,7 @@ async fn main() -> Result<()> {
                 &investigator,
                 &profile,
                 &mode,
+                &gateway,
                 agency,
                 warrant,
                 evidence_id,
@@ -68,9 +70,10 @@ async fn main() -> Result<()> {
             case,
             case_pos,
             profile,
+            gateway,
         } => {
             let case_name = resolve_case(case, case_pos)?;
-            handle_start(&config, &case_name, profile).await?;
+            handle_start(&config, &case_name, profile, gateway).await?;
         }
         Commands::Join {
             case,
@@ -222,6 +225,7 @@ fn handle_init(
     investigator: &str,
     profile_name: &str,
     mode: &str,
+    gateway: &str,
     agency: Option<String>,
     warrant: Option<String>,
     evidence_id: Option<String>,
@@ -244,6 +248,7 @@ fn handle_init(
         agency,
         warrant,
         evidence_id,
+        Some(gateway.to_string()),
     )?;
 
     // Save hardware profile into case directory
@@ -260,6 +265,10 @@ fn handle_init(
     println!(
         "  Operation Mode:   {}",
         case.metadata.operation_mode.to_uppercase()
+    );
+    println!(
+        "  Gateway Mode:     {}",
+        case.metadata.gateway.to_uppercase()
     );
     println!(
         "  Hardware Profile: {} ({})",
@@ -283,9 +292,10 @@ async fn handle_start(
     config: &VoltConfig,
     case_name: &str,
     profile_override: Option<String>,
+    gateway_override: Option<String>,
 ) -> Result<()> {
     let case_dir = find_case_dir(config, case_name);
-    let case = Case::open(&case_dir)?;
+    let mut case = Case::open(&case_dir)?;
 
     if case.metadata.status == CaseStatus::Sealed {
         anyhow::bail!(
@@ -293,6 +303,15 @@ async fn handle_start(
             case_name
         );
     }
+
+    // Allow overriding gateway on launch and update case metadata if provided
+    let gateway = if let Some(ref gw) = gateway_override {
+        case.metadata.gateway = gw.clone();
+        let _ = case.save_metadata();
+        gw.as_str()
+    } else {
+        case.metadata.gateway.as_str()
+    };
 
     // 1. Preflight safety assertion
     Preflight::check_safety(&case.dir)?;
@@ -359,6 +378,7 @@ async fn handle_start(
         "  Mode:         {}",
         case.metadata.operation_mode.to_uppercase()
     );
+    println!("  Gateway:      {}", gateway.to_uppercase());
     println!("  Identity:     {} ({})", profile.name, profile.hostname);
     println!("  Recording:    EVERYTHING (Terminal I/O + PCAP + Screenshots + Hash Chain)");
     println!(
@@ -367,8 +387,28 @@ async fn handle_start(
     );
     println!("  Exit:         Type 'exit' to close primary session\n");
 
+    // 7.5 Setup Tor daemon and SOCKS bridge if gateway is tor
+    let tor_manager = if gateway.to_lowercase() == "tor" {
+        let mut tm = volt::network::TorManager::new(&case.dir);
+        let port = match tm.ensure_tor_running() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("⚠️  [VOLT] Tor initialization warning: {}", e);
+                0
+            }
+        };
+        if port > 0 {
+            if let Err(e) = tm.start_bridge() {
+                eprintln!("⚠️  [VOLT] Tor SOCKS bridge warning: {}", e);
+            }
+        }
+        Some(tm)
+    } else {
+        None
+    };
+
     // 8. Build bubblewrap command and launch inside PTY recorder
-    let launcher = SandboxLauncher::new(&case.dir, profile);
+    let launcher = SandboxLauncher::new(&case.dir, profile).with_gateway(gateway);
     let bwrap_args = launcher.build_bwrap_args(&mounts, None);
 
     let mut full_command = vec!["bwrap".to_string()];
@@ -385,7 +425,10 @@ async fn handle_start(
         }
     };
 
-    // 9. Shutdown capture daemons cleanly
+    // 9. Shutdown capture daemons and Tor bridge cleanly
+    if let Some(mut tm) = tor_manager {
+        tm.stop();
+    }
     running_flag.store(false, Ordering::Relaxed);
     if let Some(mut child) = tcpdump_child {
         let _ = child.kill();
@@ -451,7 +494,7 @@ fn handle_exec(
     // Load hardware profile & mounts for secondary terminal
     let profile = HardwareProfile::load_or_preset(&session_info.hardware_profile)?;
     let mounts = SandboxMounts::prepare(&case.dir, &profile)?;
-    let launcher = SandboxLauncher::new(&case.dir, profile);
+    let launcher = SandboxLauncher::new(&case.dir, profile).with_gateway(&case.metadata.gateway);
     let bwrap_args = launcher.build_bwrap_args(&mounts, cmd);
 
     let mut full_command = vec!["bwrap".to_string()];

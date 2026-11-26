@@ -248,6 +248,9 @@ fi
         // 6. Cross-terminal shared environment manager (volt-env, env-share)
         Self::write_env_shim(&shim_bin_dir)?;
 
+        // 7. In-container Tor forwarder and bridge entrypoint shims
+        Self::write_tor_shims(&shim_bin_dir)?;
+
         // Prepare clean interactive root environment (.bashrc)
         let root_dir = case_dir.join("overlay/upper");
         fs::create_dir_all(&root_dir)?;
@@ -821,6 +824,63 @@ esac
 "#;
         Self::write_executable_shim(&dir.join("volt-env"), content)?;
         Self::write_executable_shim(&dir.join("env-share"), content)?;
+        Ok(())
+    }
+
+    fn write_tor_shims(dir: &Path) -> Result<()> {
+        let bridge_script = r#"#!/usr/bin/env python3
+import asyncio, sys
+
+async def pipe(r, w):
+    try:
+        while True:
+            d = await r.read(65536)
+            if not d: break
+            w.write(d); await w.drain()
+    except Exception: pass
+    finally:
+        try: w.close()
+        except Exception: pass
+
+async def handle(cr, cw, unix_path):
+    try:
+        ur, uw = await asyncio.open_unix_connection(unix_path)
+    except Exception:
+        if not cw.is_closing():
+            try: cw.close()
+            except Exception: pass
+        return
+    await asyncio.gather(pipe(cr, uw), pipe(ur, cw), return_exceptions=True)
+
+async def main():
+    if len(sys.argv) < 3:
+        sys.exit(1)
+    sock_path = sys.argv[1]
+    port = int(sys.argv[2])
+    server = await asyncio.start_server(lambda r, w: handle(r, w, sock_path), '127.0.0.1', port)
+    await server.serve_forever()
+
+if __name__ == '__main__':
+    asyncio.run(main())
+"#;
+        Self::write_executable_shim(&dir.join("volt-tor-bridge"), bridge_script)?;
+
+        let entry_script = r#"#!/bin/bash
+# VOLT In-Container Tor Bridge Entrypoint
+# Relays loopback SOCKS port inside --unshare-net to host Tor Unix socket
+SOCK="/run/qube-tor/socks.sock"
+if [ -S "$SOCK" ]; then
+    /volt-shims/volt-tor-bridge "$SOCK" 9050 >/dev/null 2>&1 &
+    /volt-shims/volt-tor-bridge "$SOCK" 19050 >/dev/null 2>&1 &
+    for _ in $(seq 1 40); do
+        python3 -c "import socket; s=socket.create_connection(('127.0.0.1', 9050), 0.1); s.close()" 2>/dev/null && break
+        sleep 0.05
+    done
+fi
+exec "$@"
+"#;
+        Self::write_executable_shim(&dir.join("volt-tor-entry.sh"), entry_script)?;
+
         Ok(())
     }
 

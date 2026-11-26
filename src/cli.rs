@@ -54,6 +54,14 @@ pub enum Commands {
         )]
         mode: String,
 
+        #[arg(
+            short = 'g',
+            long,
+            default_value = "tor",
+            help = "Gateway network mode: tor | isolate | none"
+        )]
+        gateway: String,
+
         #[arg(long, help = "Law enforcement / Security Agency name")]
         agency: Option<String>,
 
@@ -74,6 +82,9 @@ pub enum Commands {
 
         #[arg(short, long, help = "Override hardware profile template")]
         profile: Option<String>,
+
+        #[arg(short = 'g', long, help = "Override gateway network mode: tor | isolate | none")]
+        gateway: Option<String>,
     },
 
     #[command(

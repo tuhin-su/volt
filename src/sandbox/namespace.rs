@@ -6,6 +6,7 @@ use crate::sandbox::mounts::SandboxMounts;
 pub struct SandboxLauncher {
     pub case_dir: std::path::PathBuf,
     pub profile: HardwareProfile,
+    pub gateway: String,
 }
 
 impl SandboxLauncher {
@@ -13,7 +14,13 @@ impl SandboxLauncher {
         Self {
             case_dir: case_dir.to_path_buf(),
             profile,
+            gateway: "tor".to_string(),
         }
+    }
+
+    pub fn with_gateway(mut self, gateway: &str) -> Self {
+        self.gateway = gateway.to_string();
+        self
     }
 
     /// Build the bwrap command argument list with universal support for any Linux OS and Desktop Environment
@@ -26,27 +33,30 @@ impl SandboxLauncher {
 
         // Retain capabilities if running as root or privileged
         let is_root = nix::unistd::geteuid().is_root();
+        let gw = self.gateway.to_lowercase();
+        let is_tor = gw == "tor";
+        let is_isolate = gw == "isolate" || gw == "isolated" || gw == "offline";
+        let is_none = gw == "none" || gw == "clearnet" || gw == "default";
 
         if is_root {
-            // When running as root (e.g. sudo volt start), do NOT unshare the user namespace.
-            // In the Linux kernel, unsharing the user namespace while sharing the host network namespace
-            // creates a child user namespace that forfeits CAP_NET_RAW / CAP_NET_ADMIN over the host network stack.
-            // This causes raw socket operations (socket(AF_PACKET, SOCK_RAW), socket(AF_INET, SOCK_RAW))
-            // like nmap SYN/UDP scans, masscan, and hping3 to fail with EPERM (Error 1: Operation not permitted).
-            // Keeping the root process in the initial user namespace (init_user_ns) retains all network
-            // capabilities (--cap-add ALL) over the host network namespace while still isolating PID,
-            // IPC, UTS, and filesystem mounts.
+            // When running as root, retain capabilities over host network if clearnet,
+            // or isolate if gateway is isolate/tor
             args.push("--unshare-pid".to_string());
             args.push("--unshare-ipc".to_string());
             args.push("--unshare-uts".to_string());
             args.push("--unshare-cgroup-try".to_string());
             args.push("--cap-add".to_string());
             args.push("ALL".to_string());
+            if is_isolate || is_tor {
+                args.push("--unshare-net".to_string());
+            }
         } else {
             // Unprivileged rootless sandbox: unshare all namespaces including user namespace,
             // mapping the user to UID 0 / GID 0 inside the sandbox.
             args.push("--unshare-all".to_string());
-            args.push("--share-net".to_string());
+            if is_none {
+                args.push("--share-net".to_string());
+            }
             args.push("--uid".to_string());
             args.push("0".to_string());
             args.push("--gid".to_string());
@@ -366,10 +376,86 @@ impl SandboxLauncher {
         args.push("--unsetenv".to_string());
         args.push("SESSION_MANAGER".to_string());
 
+        // Gateway-specific network and proxy configurations
+        if is_tor {
+            // Forward local Tor Unix socket bridge into sandbox
+            args.push("--dir".to_string());
+            args.push("/run/qube-tor".to_string());
+
+            let case_tor = self.case_dir.join("tor");
+            args.push("--bind-try".to_string());
+            args.push(case_tor.to_string_lossy().to_string());
+            args.push("/run/qube-tor".to_string());
+
+            let tor_bridge_dirs = [
+                "/run/qube-tor",
+                "/tmp/qube-tor",
+            ];
+            for tb in &tor_bridge_dirs {
+                if Path::new(tb).exists() {
+                    args.push("--bind-try".to_string());
+                    args.push(tb.to_string());
+                    args.push("/run/qube-tor".to_string());
+                }
+            }
+
+            // In-container applications reach Tor via the in-container forwarder on 127.0.0.1:9050
+            let proxy_url = "socks5h://127.0.0.1:9050".to_string();
+
+            args.push("--setenv".to_string());
+            args.push("ALL_PROXY".to_string());
+            args.push(proxy_url.clone());
+
+            args.push("--setenv".to_string());
+            args.push("HTTP_PROXY".to_string());
+            args.push(proxy_url.clone());
+
+            args.push("--setenv".to_string());
+            args.push("HTTPS_PROXY".to_string());
+            args.push(proxy_url.clone());
+
+            args.push("--setenv".to_string());
+            args.push("all_proxy".to_string());
+            args.push(proxy_url.clone());
+
+            args.push("--setenv".to_string());
+            args.push("http_proxy".to_string());
+            args.push(proxy_url.clone());
+
+            args.push("--setenv".to_string());
+            args.push("https_proxy".to_string());
+            args.push(proxy_url);
+
+            args.push("--setenv".to_string());
+            args.push("NO_PROXY".to_string());
+            args.push("localhost,127.0.0.1".to_string());
+
+            args.push("--setenv".to_string());
+            args.push("no_proxy".to_string());
+            args.push("localhost,127.0.0.1".to_string());
+
+            args.push("--setenv".to_string());
+            args.push("TOR_SOCKS_HOST".to_string());
+            args.push("127.0.0.1".to_string());
+
+            args.push("--setenv".to_string());
+            args.push("TOR_SOCKS_PORT".to_string());
+            args.push("9050".to_string());
+        } else if is_isolate {
+            // Air-gapped offline compartment: mask DNS resolver so applications do not attempt host lookups
+            args.push("--ro-bind-try".to_string());
+            args.push("/dev/null".to_string());
+            args.push("/etc/resolv.conf".to_string());
+        }
+
         args.push("--chdir".to_string());
         args.push("/root".to_string());
 
         // 10. Command to execute inside sandbox
+        if is_tor {
+            args.push("/volt-shims/volt-tor-entry.sh".to_string());
+        }
+
         if let Some(cmd) = user_command {
             args.push("/bin/sh".to_string());
             args.push("-c".to_string());

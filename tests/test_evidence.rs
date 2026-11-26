@@ -17,6 +17,7 @@ fn test_case_init_and_genesis() {
         Some("DOJ-Cyber".to_string()),
         Some("WARRANT-2026-99A".to_string()),
         Some("EVID-001".to_string()),
+        Some("tor".to_string()),
     )
     .unwrap();
 
@@ -166,6 +167,7 @@ fn test_report_with_short_payload_hashes() {
         None,
         None,
         None,
+        Some("tor".to_string()),
     )
     .unwrap();
 

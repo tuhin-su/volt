@@ -687,4 +687,79 @@ fn test_triage_entropy_magic_and_iocs() {
     assert!(ips.contains("45.33.32.156"));
     assert!(!ips.contains("127.0.0.1"));
     assert!(urls.contains("http://c2.evil.test:8080/stage2"));
+
+    let yara_hits = volt::evidence::triage::scan_bytes_builtin_signatures(b"UPX! something /dev/tcp/1.2.3.4/4444");
+    assert!(yara_hits.iter().any(|h| h.contains("UPX_Packer")));
+    assert!(yara_hits.iter().any(|h| h.contains("ReverseShell_DevTcp")));
+}
+
+#[test]
+fn test_preflight_backend_awareness_and_kvm_stealth() {
+    use volt::backend::kvm::{KvmLauncher, KvmOptions};
+    use volt::backend::podman::PodmanLauncher;
+    use volt::backend::BackendKind;
+    use volt::sandbox::Preflight;
+
+    let tmp = tempdir().unwrap();
+    // KVM preflight does not require bwrap
+    assert!(Preflight::check_safety_for_backend(tmp.path(), &BackendKind::Kvm).is_ok());
+
+    let profile = HardwareProfile::dell_latitude();
+    let mounts = volt::sandbox::SandboxMounts::prepare(tmp.path(), &profile).unwrap();
+    let klauncher = KvmLauncher::new(
+        "STEALTH-01",
+        tmp.path(),
+        profile.clone(),
+        Some(tmp.path().join("disk.qcow2")),
+        KvmOptions {
+            net_specs: vec!["sink".to_string()],
+            ..Default::default()
+        },
+    );
+    let _ = std::fs::create_dir_all(klauncher.transfer_dir());
+    let qargs = klauncher.build_qemu_args(Some(&tmp.path().join("vm/overlay.qcow2")), None, None).unwrap();
+    let qstr = qargs.join(" ");
+    assert!(qstr.contains("-smbios type=0,vendor="));
+    assert!(qstr.contains("-smbios type=2,manufacturer="));
+    assert!(qstr.contains("-smbios type=3,manufacturer="));
+    assert!(qstr.contains("mount_tag=volt_transfer"));
+    assert!(qstr.contains("guestfwd=tcp:10.0.2.250:80"));
+
+    // Podman overrides entrypoint cleanly
+    let plauncher = PodmanLauncher::new(
+        "ALP-01",
+        tmp.path(),
+        profile,
+        "docker.io/alpine:latest".to_string(),
+        Default::default(),
+    )
+    .with_proxy("socks5h://127.0.0.1:9050");
+    let pargs = plauncher.build_run_args(&mounts, None);
+    assert!(pargs.iter().any(|a| a == "--entrypoint="));
+}
+
+#[tokio::test]
+async fn test_fakenet_sink_http_response_and_log() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+    use volt::network::FakeNetServer;
+
+    let tmp = tempdir().unwrap();
+    let mut srv = FakeNetServer::new(tmp.path());
+    let sock = srv.start().unwrap();
+
+    let mut client = UnixStream::connect(&sock).await.unwrap();
+    client
+        .write_all(b"GET /beacon HTTP/1.1\r\nHost: evil.c2.invalid\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = vec![0u8; 512];
+    let n = client.read(&mut buf).await.unwrap();
+    let resp = String::from_utf8_lossy(&buf[..n]);
+    assert!(resp.contains("HTTP/1.1 200 OK"));
+    assert!(resp.contains("volt-fakenet"));
+
+    srv.stop();
+    let log = std::fs::read_to_string(&srv.log_path).unwrap();
+    assert!(log.contains("evil.c2.invalid"));
 }

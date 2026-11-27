@@ -1,6 +1,7 @@
 pub mod crypto_ext;
 pub mod hashchain;
 pub mod manifest;
+pub mod replay;
 pub mod report;
 pub mod triage;
 pub mod vault;

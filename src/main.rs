@@ -5,16 +5,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use volt::backend::kvm::{manage_vm_snapshot, KvmLauncher, KvmOptions, VmNetSpec};
-use volt::backend::podman::{ensure_podman_image, list_available_cdi_specs, PodmanLauncher, PodmanOptions};
+use volt::backend::podman::{
+    ensure_podman_image, validate_cdi_devices, PodmanLauncher, PodmanOptions,
+};
 use volt::backend::BackendKind;
 use volt::cli::{Cli, Commands, SwitchAction};
 use volt::core::case::{Case, CaseStatus, SandboxOptions};
 use volt::core::config::VoltConfig;
 use volt::core::session::SessionInfo;
+use volt::evidence::replay::replay_terminal_stream;
 use volt::evidence::{crypto_ext, EvidenceManifest, EvidenceVault, HashChain, ReportGenerator, TriageReport};
 use volt::hwgen::HardwareProfile;
-use volt::network::switch::{create_isolated_linux_bridge, default_switch_dir, interface_exists, switch_socket_path};
-use volt::network::{ProxyConfig, ProxyManager, TcpdumpManager, VirtualSwitch};
+use volt::network::switch::{
+    create_isolated_linux_bridge, default_switch_dir, interface_exists, spawn_detached_switch,
+    stop_switch_daemon, switch_socket_path,
+};
+use volt::network::{FakeNetServer, ProxyConfig, ProxyManager, TcpdumpManager, VirtualSwitch};
 use volt::recorder::PtyRecorder;
 use volt::sandbox::cgroups::ResourceLimits;
 use volt::sandbox::{seccomp, FilesystemDiff, Preflight, SandboxLauncher, SandboxMounts};
@@ -195,6 +201,7 @@ async fn main() -> Result<()> {
             vm_net,
             vm_display,
             snapshot,
+            trace,
         } => {
             let case_name = resolve_case(case, case_pos)?;
             handle_start(
@@ -211,6 +218,7 @@ async fn main() -> Result<()> {
                 vm_net,
                 vm_display,
                 snapshot,
+                trace,
             )
             .await?;
         }
@@ -234,9 +242,22 @@ async fn main() -> Result<()> {
             let case_name = resolve_case(case, None)?;
             handle_snapshot(&config, &case_name, &action, tag.as_deref())?;
         }
-        Commands::Triage { case, case_pos } => {
+        Commands::Triage { case, case_pos, yara } => {
             let case_name = resolve_case(case, case_pos)?;
-            handle_triage(&config, &case_name)?;
+            handle_triage(&config, &case_name, yara.as_deref())?;
+        }
+        Commands::Memdump { case, case_pos, label } => {
+            let case_name = resolve_case(case, case_pos)?;
+            handle_memdump(&config, &case_name, label.as_deref())?;
+        }
+        Commands::Replay {
+            case,
+            case_pos,
+            stream,
+            speed,
+        } => {
+            let case_name = resolve_case(case, case_pos)?;
+            handle_replay(&config, &case_name, &stream, speed)?;
         }
         Commands::Seal {
             case,
@@ -248,6 +269,10 @@ async fn main() -> Result<()> {
             let case_name = resolve_case(case, case_pos)?;
             handle_seal(&config, &case_name, sign || encrypt, gpg_key)?;
         }
+        Commands::Unseal { case, case_pos } => {
+            let case_name = resolve_case(case, case_pos)?;
+            handle_unseal(&config, &case_name)?;
+        }
         Commands::Shred {
             case,
             case_pos,
@@ -256,20 +281,25 @@ async fn main() -> Result<()> {
             let case_name = resolve_case(case, case_pos)?;
             handle_shred(&config, &case_name, yes)?;
         }
-        Commands::Verify { target, case } => {
+        Commands::Verify {
+            target,
+            case,
+            decrypt,
+        } => {
             let target_str = target.or(case).ok_or_else(|| {
                 anyhow::anyhow!("Missing target case directory or .volt bundle to verify.")
             })?;
-            handle_verify(&config, &target_str)?;
+            handle_verify(&config, &target_str, decrypt)?;
         }
         Commands::Report {
             case,
             case_pos,
             format,
             output,
+            decrypt,
         } => {
             let case_name = resolve_case(case, case_pos)?;
-            handle_report(&config, &case_name, &format, output)?;
+            handle_report(&config, &case_name, &format, output, decrypt)?;
         }
         Commands::Status { case, case_pos } => {
             let filter = case.or(case_pos);
@@ -325,15 +355,19 @@ fn resolve_case(case_flag: Option<String>, case_pos: Option<String>) -> Result<S
     })
 }
 
+fn case_exists_at(dir: &Path) -> bool {
+    dir.join("case.json").exists() || dir.join("case.json.gpg").exists()
+}
+
 /// Locate a case directory across global ~/.cases, local ./cases, or direct paths
 fn find_case_dir(config: &VoltConfig, case_name: &str) -> PathBuf {
     let direct = Path::new(case_name);
-    if direct.join("case.json").exists() {
+    if case_exists_at(direct) {
         return direct.to_path_buf();
     }
 
     let in_config = config.cases_dir.join(case_name);
-    if in_config.join("case.json").exists() {
+    if case_exists_at(&in_config) {
         return in_config;
     }
 
@@ -341,7 +375,7 @@ fn find_case_dir(config: &VoltConfig, case_name: &str) -> PathBuf {
         if let Some(user_home) = volt::core::config::resolve_user_home(&sudo_user) {
             for sub in &[".cases", "cases", "Documents/cases"] {
                 let p = user_home.join(sub).join(case_name);
-                if p.join("case.json").exists() {
+                if case_exists_at(&p) {
                     return p;
                 }
             }
@@ -351,14 +385,14 @@ fn find_case_dir(config: &VoltConfig, case_name: &str) -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
         for sub in &[".cases", "cases", "Documents/cases"] {
             let p = PathBuf::from(&home).join(sub).join(case_name);
-            if p.join("case.json").exists() {
+            if case_exists_at(&p) {
                 return p;
             }
         }
     }
 
     let in_cwd = Path::new("./cases").join(case_name);
-    if in_cwd.join("case.json").exists() {
+    if case_exists_at(&in_cwd) {
         return in_cwd;
     }
 
@@ -471,6 +505,7 @@ async fn handle_start(
     vm_net_override: Vec<String>,
     vm_display_override: Option<String>,
     snapshot_override: bool,
+    trace_syscalls: bool,
 ) -> Result<()> {
     let case_dir = find_case_dir(config, case_name);
     let mut case = Case::open(&case_dir)?;
@@ -506,8 +541,8 @@ async fn handle_start(
 
     let backend_kind = BackendKind::parse(&case.metadata.backend)?;
 
-    // 1. Preflight safety assertion
-    Preflight::check_safety(&case.dir)?;
+    // 1. Backend-specific preflight safety assertion
+    Preflight::check_safety_for_backend(&case.dir, &backend_kind)?;
 
     // 2. Load hardware profile & prepare identity spoof tree + shims
     let profile_name = profile_override
@@ -597,7 +632,7 @@ async fn handle_start(
     let file_diff = FilesystemDiff::snapshot_before(&case.dir)?;
     let pty_recorder = PtyRecorder::new(case.evidence_dir().join("terminal_stream_primary.jsonl"));
 
-    let mut active_switches: Vec<VirtualSwitch> = Vec::new();
+    let mut fakenet_server: Option<FakeNetServer> = None;
     let mut seccomp_fd_guard = None;
 
     println!("⚡ VOLT Session Active");
@@ -637,7 +672,21 @@ async fn handle_start(
             );
             seccomp_fd_guard = seccomp_fd;
 
-            let mut raw_cmd = vec!["bwrap".to_string()];
+            let mut raw_cmd = Vec::new();
+            if trace_syscalls {
+                let trace_out = case.dir.join("logs/syscalls.trace");
+                let _ = std::fs::create_dir_all(case.dir.join("logs"));
+                raw_cmd.extend([
+                    "strace".to_string(),
+                    "-f".to_string(),
+                    "-e".to_string(),
+                    "trace=process,network,file".to_string(),
+                    "-o".to_string(),
+                    trace_out.to_string_lossy().to_string(),
+                    "--".to_string(),
+                ]);
+            }
+            raw_cmd.push("bwrap".to_string());
             raw_cmd.extend(bwrap_args);
             let full_command = limits.wrap_with_systemd_scope(raw_cmd);
 
@@ -707,8 +756,7 @@ async fn handle_start(
                 }
             }
             if !pm_opts.cdi_devices.is_empty() {
-                let avail = list_available_cdi_specs(&pm_opts.cdi_dirs);
-                tracing::info!("Discovered {} CDI spec file(s)", avail.len());
+                validate_cdi_devices(&pm_opts.cdi_devices, &pm_opts.cdi_dirs)?;
             }
 
             let limits = ResourceLimits {
@@ -789,16 +837,24 @@ async fn handle_start(
             )
             .with_proxy(&case.metadata.proxy);
 
-            // Auto-start any requested VM-only L2 switches (`--vm-net switch:<name>`)
+            // Spawn detached L2 virtual switches (`switch:<name>`) + FakeNet sink (`sink`) if requested
             for spec in launcher.resolved_net_specs()? {
-                if let VmNetSpec::Switch(sw_name) = spec {
-                    let sock = switch_socket_path(&sw_name)?;
-                    if !VirtualSwitch::is_active(&sock) {
-                        let mut sw = VirtualSwitch::new(&sw_name)?;
-                        let pcap = Some(case.pcaps_dir().join(format!("switch_{}.pcap", sw_name)));
-                        sw.start(pcap)?;
-                        active_switches.push(sw);
+                match spec {
+                    VmNetSpec::Switch(sw_name) => {
+                        let sock = switch_socket_path(&sw_name)?;
+                        if !VirtualSwitch::is_active(&sock) {
+                            let pcap = case.pcaps_dir().join(format!("switch_{}.pcap", sw_name));
+                            spawn_detached_switch(&sw_name, Some(&pcap))?;
+                        }
                     }
+                    VmNetSpec::Sink => {
+                        if fakenet_server.is_none() {
+                            let mut fn_srv = FakeNetServer::new(&case.dir);
+                            fn_srv.start()?;
+                            fakenet_server = Some(fn_srv);
+                        }
+                    }
+                    _ => {}
                 }
             }
 
@@ -824,9 +880,16 @@ async fn handle_start(
         tracing::warn!("Failed to record file_changes.jsonl: {}", e);
     }
 
-    // 9. Shutdown switches, proxy bridge, and capture daemons cleanly
-    for mut sw in active_switches {
-        sw.stop();
+    // Record trace file hash if syscall tracing ran
+    let trace_path = case.dir.join("logs/syscalls.trace");
+    if trace_path.exists() {
+        let _ = vault.record_file(&trace_path, "SYSCALL_TRACE");
+    }
+
+    // 9. Shutdown FakeNet sink, proxy bridge, and capture daemons cleanly
+    //    (Note: detached L2 switches stay alive for peer VMs until `volt switch stop <name>`)
+    if let Some(mut fn_srv) = fakenet_server {
+        fn_srv.stop();
     }
     if let Some(mut pm) = proxy_manager {
         pm.stop();
@@ -1062,10 +1125,8 @@ async fn handle_switch(action: SwitchAction) -> Result<()> {
             }
         }
         SwitchAction::Stop { name } => {
-            let sock = switch_socket_path(&name)?;
-            if sock.exists() {
-                std::fs::remove_file(&sock)?;
-                println!("Removed switch socket {}", sock.display());
+            if stop_switch_daemon(&name)? {
+                println!("Stopped switch daemon '{}'", name);
             } else {
                 println!("Switch '{}' not found", name);
             }
@@ -1087,10 +1148,10 @@ fn handle_snapshot(config: &VoltConfig, case_name: &str, action: &str, tag: Opti
     Ok(())
 }
 
-fn handle_triage(config: &VoltConfig, case_name: &str) -> Result<()> {
+fn handle_triage(config: &VoltConfig, case_name: &str, yara: Option<&Path>) -> Result<()> {
     let case_dir = find_case_dir(config, case_name);
     let case = Case::open(&case_dir)?;
-    let report = TriageReport::analyze_case(&case)?;
+    let report = TriageReport::analyze_case_with_yara(&case, yara)?;
     let out_path = report.save(&case)?;
 
     if let Ok(vault) = EvidenceVault::open(&case) {
@@ -1101,15 +1162,69 @@ fn handle_triage(config: &VoltConfig, case_name: &str) -> Result<()> {
     println!("  Case:                {}", case_name);
     println!("  Dropped/Analyzed:    {} files", report.artifacts.len());
     println!("  High-Entropy Alerts: {}", report.high_entropy_alerts);
+    println!("  YARA Signature Hits: {}", report.yara_matches);
     println!("  Extracted IPs:       {}", report.extracted_ips.len());
     println!("  Extracted URLs:      {}", report.extracted_urls.len());
+    println!("  Extracted Domains:   {}", report.extracted_domains.len());
     println!("  Output JSON:         {}", out_path.display());
 
     for a in &report.artifacts {
         if a.packed_or_encrypted_suspect {
             println!("  ⚠️  HIGH ENTROPY ({:.2}): {} [{}]", a.shannon_entropy, a.path, a.file_type);
         }
+        for hit in &a.yara_hits {
+            println!("  🚨 YARA HIT ({}): {}", hit, a.path);
+        }
     }
+    Ok(())
+}
+
+fn handle_memdump(config: &VoltConfig, case_name: &str, label: Option<&str>) -> Result<()> {
+    let case_dir = find_case_dir(config, case_name);
+    let case = Case::open(&case_dir)?;
+    if case.metadata.backend != "kvm" {
+        bail!("'volt memdump' requires a running '--backend kvm' VM session.");
+    }
+    let dump_path = KvmLauncher::qmp_memdump(&case_dir, label)?;
+    let sha = volt::utils::crypto::sha256_file(&dump_path)?;
+    let vault = EvidenceVault::open(&case)?;
+    let tip = vault.record_event("MEMDUMP_QMP", &sha)?;
+
+    println!("🧠 Guest Physical RAM ELF Core Dumped via QMP");
+    println!("  File: {}", dump_path.display());
+    println!("  SHA:  {}", sha);
+    println!("  Tip:  {}", tip);
+    println!("  Next: volatility3 -f {} linux.pslist", dump_path.display());
+    Ok(())
+}
+
+fn handle_replay(
+    config: &VoltConfig,
+    case_name: &str,
+    stream: &str,
+    speed: f64,
+) -> Result<()> {
+    let case_dir = find_case_dir(config, case_name);
+    let filename = if stream == "primary" {
+        "terminal_stream_primary.jsonl".to_string()
+    } else if stream.ends_with(".jsonl") {
+        stream.to_string()
+    } else {
+        format!("terminal_stream_{}.jsonl", stream)
+    };
+    let path = case_dir.join("evidence").join(filename);
+    replay_terminal_stream(&path, speed)
+}
+
+fn handle_unseal(config: &VoltConfig, case_name: &str) -> Result<()> {
+    let case_dir = find_case_dir(config, case_name);
+    if !crypto_ext::is_case_encrypted(&case_dir) {
+        println!("Case '{}' is not GPG-encrypted.", case_name);
+        return Ok(());
+    }
+    let pass = std::env::var("VOLT_PASSPHRASE").ok();
+    let count = crypto_ext::decrypt_case_in_place(&case_dir, pass.as_deref())?;
+    println!("🔓 Decrypted {} file(s) in case '{}'.", count, case_name);
     Ok(())
 }
 
@@ -1168,59 +1283,78 @@ fn handle_report(
     case_name: &str,
     format: &str,
     output: Option<PathBuf>,
+    decrypt: bool,
 ) -> Result<()> {
-    let case_dir = find_case_dir(config, case_name);
-    let case = Case::open(&case_dir)?;
-
-    let manifest_file = case_dir.join("evidence_manifest.json");
-    let manifest = if manifest_file.exists() {
-        let content = std::fs::read_to_string(&manifest_file)?;
-        serde_json::from_str(&content)?
+    let orig_case_dir = find_case_dir(config, case_name);
+    let mut temp_decrypted: Option<PathBuf> = None;
+    let working_dir = if decrypt || crypto_ext::is_case_encrypted(&orig_case_dir) {
+        let pass = std::env::var("VOLT_PASSPHRASE").ok();
+        let td = crypto_ext::decrypt_case_to_temp(&orig_case_dir, pass.as_deref())?;
+        temp_decrypted = Some(td.clone());
+        td
     } else {
-        let vault = EvidenceVault::open(&case)?;
-        let tip = vault.chain.current_tip();
-        EvidenceManifest::build(
-            &case.dir,
-            &case.metadata.case_name,
-            &case.metadata.investigator,
-            &case.metadata.hardware_profile,
-            &tip,
-        )?
+        orig_case_dir.clone()
     };
 
-    let out_path = output.unwrap_or_else(|| {
-        case.reports_dir().join(format!(
-            "{}_audit_report.{}",
-            case_name,
-            if format == "html" { "html" } else { "md" }
-        ))
-    });
-
-    if format == "html" {
-        let html = ReportGenerator::generate_html(&case, &manifest)?;
-        std::fs::write(&out_path, html)?;
-    } else {
-        let md_report = ReportGenerator::generate_markdown(&case, &manifest)?;
-        std::fs::write(&out_path, md_report)?;
-    }
-
-    println!("🏛️ Forensic Audit Report Generated!");
-    println!("  Destination: {}", out_path.display());
-    println!("  Case:        {}", case_name);
-    println!(
-        "  Status:      {}",
-        if case.metadata.status == CaseStatus::Sealed {
-            "SEALED (Court-Ready)"
+    let res = (|| -> Result<()> {
+        let case = Case::open(&working_dir)?;
+        let manifest_file = working_dir.join("evidence_manifest.json");
+        let manifest = if manifest_file.exists() {
+            let content = std::fs::read_to_string(&manifest_file)?;
+            serde_json::from_str(&content)?
         } else {
-            "DRAFT"
-        }
-    );
+            let vault = EvidenceVault::open(&case)?;
+            let tip = vault.chain.current_tip();
+            EvidenceManifest::build(
+                &case.dir,
+                &case.metadata.case_name,
+                &case.metadata.investigator,
+                &case.metadata.hardware_profile,
+                &tip,
+            )?
+        };
 
-    Ok(())
+        let out_path = output.unwrap_or_else(|| {
+            orig_case_dir.join("reports").join(format!(
+                "{}_audit_report.{}",
+                case_name,
+                if format == "html" { "html" } else { "md" }
+            ))
+        });
+        if let Some(p) = out_path.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+
+        if format == "html" {
+            let html = ReportGenerator::generate_html(&case, &manifest)?;
+            std::fs::write(&out_path, html)?;
+        } else {
+            let md_report = ReportGenerator::generate_markdown(&case, &manifest)?;
+            std::fs::write(&out_path, md_report)?;
+        }
+
+        println!("🏛️ Forensic Audit Report Generated!");
+        println!("  Destination: {}", out_path.display());
+        println!("  Case:        {}", case_name);
+        println!(
+            "  Status:      {}",
+            if case.metadata.status == CaseStatus::Sealed {
+                "SEALED (Court-Ready)"
+            } else {
+                "DRAFT"
+            }
+        );
+        Ok(())
+    })();
+
+    if let Some(td) = temp_decrypted {
+        let _ = crypto_ext::shred_directory(&td);
+    }
+    res
 }
 
-fn handle_verify(config: &VoltConfig, target: &Path) -> Result<()> {
-    let case_dir = if target.join("case.json").exists() || target.join("evidence").exists() {
+fn handle_verify(config: &VoltConfig, target: &Path, decrypt: bool) -> Result<()> {
+    let orig_dir = if case_exists_at(target) || target.join("evidence").exists() {
         target.to_path_buf()
     } else if target.is_file() {
         target.parent().unwrap_or(Path::new(".")).to_path_buf()
@@ -1229,46 +1363,64 @@ fn handle_verify(config: &VoltConfig, target: &Path) -> Result<()> {
         find_case_dir(config, &name)
     };
 
-    println!("🔍 Verifying VOLT Evidence Integrity for {:?}", case_dir);
+    let mut temp_decrypted: Option<PathBuf> = None;
+    let case_dir = if decrypt || crypto_ext::is_case_encrypted(&orig_dir) {
+        let pass = std::env::var("VOLT_PASSPHRASE").ok();
+        let td = crypto_ext::decrypt_case_to_temp(&orig_dir, pass.as_deref())?;
+        temp_decrypted = Some(td.clone());
+        println!("🔓 Temporarily decrypted vault for cryptographic verification...");
+        td
+    } else {
+        orig_dir.clone()
+    };
 
-    let chain_file = case_dir.join("evidence/chain.jsonl");
-    if !chain_file.exists() {
-        bail!("Missing chain.jsonl in {:?}", chain_file);
-    }
-    let total_blocks = HashChain::verify_file(&chain_file)?;
-    println!(
-        "  ✓ Cryptographic hash chain: VERIFIED ({} sequential blocks intact)",
-        total_blocks
-    );
+    let res = (|| -> Result<()> {
+        println!("🔍 Verifying VOLT Evidence Integrity for {:?}", orig_dir);
 
-    let manifest_file = case_dir.join("evidence_manifest.json");
-    if manifest_file.exists() {
-        let content = std::fs::read_to_string(&manifest_file)?;
-        let manifest: EvidenceManifest = serde_json::from_str(&content)?;
-
-        for (rel, entry) in &manifest.artifacts {
-            let full_path = case_dir.join(rel);
-            if !full_path.exists() {
-                bail!("Missing evidence artifact: {:?}", full_path);
-            }
-            let current_hash = volt::utils::crypto::sha256_file(&full_path)?;
-            if current_hash != entry.sha256 {
-                bail!(
-                    "Artifact TAMPERED: {:?} (expected {} vs found {})",
-                    rel,
-                    entry.sha256,
-                    current_hash
-                );
-            }
+        let chain_file = case_dir.join("evidence/chain.jsonl");
+        if !chain_file.exists() {
+            bail!("Missing chain.jsonl in {:?}", chain_file);
         }
+        let total_blocks = HashChain::verify_file(&chain_file)?;
         println!(
-            "  ✓ Manifest artifacts:       VERIFIED (all {} files match SHA-256)",
-            manifest.total_artifacts
+            "  ✓ Cryptographic hash chain: VERIFIED ({} sequential blocks intact)",
+            total_blocks
         );
-    }
 
-    println!("\n✅ VERIFICATION PASSED — Evidence integrity is 100% intact and untampered.");
-    Ok(())
+        let manifest_file = case_dir.join("evidence_manifest.json");
+        if manifest_file.exists() {
+            let content = std::fs::read_to_string(&manifest_file)?;
+            let manifest: EvidenceManifest = serde_json::from_str(&content)?;
+
+            for (rel, entry) in &manifest.artifacts {
+                let full_path = case_dir.join(rel);
+                if !full_path.exists() {
+                    bail!("Missing evidence artifact: {:?}", full_path);
+                }
+                let current_hash = volt::utils::crypto::sha256_file(&full_path)?;
+                if current_hash != entry.sha256 {
+                    bail!(
+                        "Artifact TAMPERED: {:?} (expected {} vs found {})",
+                        rel,
+                        entry.sha256,
+                        current_hash
+                    );
+                }
+            }
+            println!(
+                "  ✓ Manifest artifacts:       VERIFIED (all {} files match SHA-256)",
+                manifest.total_artifacts
+            );
+        }
+
+        println!("\n✅ VERIFICATION PASSED — Evidence integrity is 100% intact and untampered.");
+        Ok(())
+    })();
+
+    if let Some(td) = temp_decrypted {
+        let _ = crypto_ext::shred_directory(&td);
+    }
+    res
 }
 
 fn handle_status(config: &VoltConfig, case_filter: Option<String>) -> Result<()> {
@@ -1299,7 +1451,7 @@ fn handle_status(config: &VoltConfig, case_filter: Option<String>) -> Result<()>
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_dir() && path.join("case.json").exists() {
+                if path.is_dir() && case_exists_at(&path) {
                     let name = path
                         .file_name()
                         .unwrap_or_default()
@@ -1319,6 +1471,8 @@ fn handle_status(config: &VoltConfig, case_filter: Option<String>) -> Result<()>
                     let active = SessionInfo::session_file(&path).exists();
                     let status = if active {
                         "ACTIVE (Recording - Multi-Terminal Enabled)"
+                    } else if crypto_ext::is_case_encrypted(&path) {
+                        "SEALED (GPG Encrypted at Rest)"
                     } else if path.join("evidence_manifest.json").exists() {
                         "SEALED (Court-Ready)"
                     } else {
@@ -1380,11 +1534,19 @@ fn handle_export(
     output: Option<PathBuf>,
 ) -> Result<()> {
     let case_dir = find_case_dir(config, case_name);
-    let case = Case::open(&case_dir)?;
-
-    if case.metadata.status != CaseStatus::Sealed {
-        bail!("Case must be sealed before exporting. Run 'volt seal --case {}' first.", case_name);
-    }
+    let is_enc = crypto_ext::is_case_encrypted(&case_dir);
+    let parent_dir = if !is_enc {
+        let case = Case::open(&case_dir)?;
+        if case.metadata.status != CaseStatus::Sealed {
+            bail!("Case must be sealed before exporting. Run 'volt seal --case {}' first.", case_name);
+        }
+        case.dir.parent().unwrap_or(Path::new(".")).to_path_buf()
+    } else {
+        if !case_dir.join("evidence_manifest.json.gpg").exists() && !case_dir.join("evidence_manifest.json").exists() {
+            bail!("Encrypted case '{}' must be sealed before exporting.", case_name);
+        }
+        case_dir.parent().unwrap_or(Path::new(".")).to_path_buf()
+    };
 
     let out_file = output.unwrap_or_else(|| {
         PathBuf::from(format!(
@@ -1400,7 +1562,7 @@ fn handle_export(
         .arg("-czf")
         .arg(&out_file)
         .arg("-C")
-        .arg(case.dir.parent().unwrap_or(Path::new(".")))
+        .arg(&parent_dir)
         .arg(case_name)
         .status()?;
 

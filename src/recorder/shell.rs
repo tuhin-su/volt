@@ -9,19 +9,28 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::evidence::EvidenceVault;
 use crate::sandbox::cgroups::ResourceLimits;
-use crate::utils::crypto::sha256_bytes;
+use crate::utils::crypto::{sha256_bytes, sha256_file};
 use crate::utils::timestamps::now_rfc3339;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct TerminalChunk {
     pub timestamp: String,
-    pub direction: String, // "stdin" or "stdout"
+    pub direction: String, // "stdin" | "stdin_redacted" | "stdout"
     pub bytes_len: usize,
     pub data_hex: String,
     pub chunk_hash: String,
+}
+
+#[derive(Default)]
+struct StreamBatchState {
+    chunk_count: u64,
+    last_commit: Option<Instant>,
+    redact_stdin: bool,
+    recent_stdout: String,
 }
 
 pub struct PtyRecorder {
@@ -37,7 +46,7 @@ impl PtyRecorder {
 
     /// Spawn a command inside a pseudo-terminal while capturing all stdin & stdout I/O.
     pub fn run_session(&self, command_args: &[String], vault: Arc<EvidenceVault>) -> Result<i32> {
-        self.run_session_with_hook(command_args, vault, |_| {})
+        self.run_session_controlled(command_args, vault, None, |_| {})
     }
 
     /// Spawn a command inside a pseudo-terminal with a hook invoked right after fork
@@ -54,7 +63,8 @@ impl PtyRecorder {
         self.run_session_controlled(command_args, vault, None, on_spawn)
     }
 
-    /// Spawn a command inside a PTY with optional POSIX rlimits, session timeout watchdog,
+    /// Spawn a command inside a PTY with optional POSIX rlimits, password input redaction,
+    /// batched HashChain checkpoints (avoiding per-keystroke fsync bottlenecks), timeout watchdog,
     /// and post-fork child PID hook.
     pub fn run_session_controlled<F>(
         &self,
@@ -81,7 +91,6 @@ impl PtyRecorder {
         let max_pids = limits.and_then(|l| l.max_pids.map(|p| p as u64));
         let timeout_secs = limits.and_then(|l| l.timeout_secs);
 
-        // Query caller's terminal window size so child PTY has matching columns/rows
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
         let has_ws = unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
         let nix_ws = if has_ws && ws.ws_col > 0 && ws.ws_row > 0 {
@@ -99,7 +108,6 @@ impl PtyRecorder {
         let master_fd = pty.master;
         let slave_fd = pty.slave;
 
-        // Put stdin in raw mode so all keystrokes pass directly to PTY
         let stdin = io::stdin();
         let orig_termios = tcgetattr(&stdin).ok();
 
@@ -133,12 +141,10 @@ impl PtyRecorder {
             Ok(ForkResult::Parent { child }) => {
                 close(slave_fd.as_raw_fd()).ok();
 
-                // Notify caller of child PID immediately
                 on_spawn(child.as_raw() as u32);
 
                 let running = Arc::new(AtomicBool::new(true));
 
-                // Optional session detonation timeout watchdog
                 if let Some(secs) = timeout_secs {
                     if secs > 0 {
                         let r_tm = running.clone();
@@ -172,13 +178,19 @@ impl PtyRecorder {
                     .open(&self.log_file)
                     .context("Failed to open terminal stream log")?;
                 let log_out = Arc::new(Mutex::new(log_file));
+                let state = Arc::new(Mutex::new(StreamBatchState {
+                    last_commit: Some(Instant::now()),
+                    ..Default::default()
+                }));
 
                 let master_raw = master_fd.as_raw_fd();
 
-                // Thread: copy stdin -> master PTY AND record every stdin chunk
+                // Thread: copy stdin -> master PTY and log (redacting masked password prompts)
                 let r_clone = running.clone();
                 let in_log = log_out.clone();
+                let in_state = state.clone();
                 let in_vault = vault.clone();
+                let in_path = self.log_file.clone();
                 std::thread::spawn(move || {
                     let mut buf = [0u8; 1024];
                     let mut stdin_reader = io::stdin();
@@ -190,7 +202,14 @@ impl PtyRecorder {
                                 let _ = unsafe {
                                     libc::write(master_raw, input_bytes.as_ptr() as _, n)
                                 };
-                                record_chunk(&in_log, &in_vault, "stdin", input_bytes, false);
+                                record_chunk(
+                                    &in_path,
+                                    &in_log,
+                                    &in_state,
+                                    &in_vault,
+                                    "stdin",
+                                    input_bytes,
+                                );
                             }
                             Err(_) => break,
                         }
@@ -210,14 +229,25 @@ impl PtyRecorder {
                     let _ = stdout.write_all(chunk_bytes);
                     let _ = stdout.flush();
 
-                    record_chunk(&log_out, &vault, "stdout", chunk_bytes, true);
+                    record_chunk(
+                        &self.log_file,
+                        &log_out,
+                        &state,
+                        &vault,
+                        "stdout",
+                        chunk_bytes,
+                    );
                 }
 
                 running.store(false, Ordering::Relaxed);
 
-                // Final fsync of terminal stream log
                 if let Ok(file) = log_out.lock() {
                     let _ = file.sync_all();
+                }
+
+                // Final cryptographic checkpoint covering the full terminal stream
+                if let Ok(stream_sha) = sha256_file(&self.log_file) {
+                    let _ = vault.record_event("PTY_STREAM_FINAL", &stream_sha);
                 }
 
                 if let Some(ref term) = orig_termios {
@@ -244,19 +274,69 @@ impl PtyRecorder {
     }
 }
 
+fn looks_like_password_prompt(text: &str) -> bool {
+    let lower = text.trim_end().to_ascii_lowercase();
+    lower.ends_with("password:")
+        || lower.ends_with("passphrase:")
+        || lower.ends_with("enter passphrase:")
+        || lower.ends_with("pin:")
+        || lower.ends_with("token:")
+        || lower.contains("[sudo] password")
+}
+
 fn record_chunk(
+    log_path: &Path,
     log_out: &Arc<Mutex<File>>,
+    state: &Arc<Mutex<StreamBatchState>>,
     vault: &Arc<EvidenceVault>,
     direction: &str,
     chunk_bytes: &[u8],
-    sync_disk: bool,
 ) {
+    let mut is_redacted = false;
+    let mut should_checkpoint = false;
+
+    if let Ok(mut st) = state.lock() {
+        if direction == "stdout" {
+            let lossy = String::from_utf8_lossy(chunk_bytes);
+            st.recent_stdout.push_str(&lossy);
+            if st.recent_stdout.len() > 256 {
+                let drop_len = st.recent_stdout.len() - 256;
+                st.recent_stdout.drain(..drop_len);
+            }
+            st.redact_stdin = looks_like_password_prompt(&st.recent_stdout);
+        } else if direction == "stdin" && st.redact_stdin {
+            is_redacted = true;
+            if chunk_bytes.contains(&b'\r') || chunk_bytes.contains(&b'\n') {
+                st.redact_stdin = false;
+                st.recent_stdout.clear();
+            }
+        }
+
+        st.chunk_count += 1;
+        let elapsed_ok = st
+            .last_commit
+            .map(|t| t.elapsed().as_secs() >= 5)
+            .unwrap_or(true);
+        if st.chunk_count % 64 == 0 || elapsed_ok {
+            st.last_commit = Some(Instant::now());
+            should_checkpoint = true;
+        }
+    }
+
     let chunk_hash = sha256_bytes(chunk_bytes);
     let rec = TerminalChunk {
         timestamp: now_rfc3339(),
-        direction: direction.to_string(),
+        direction: if is_redacted {
+            "stdin_redacted".to_string()
+        } else {
+            direction.to_string()
+        },
         bytes_len: chunk_bytes.len(),
-        data_hex: hex::encode(chunk_bytes),
+        data_hex: if is_redacted {
+            "<REDACTED>".to_string()
+        } else {
+            hex::encode(chunk_bytes)
+        },
         chunk_hash: chunk_hash.clone(),
     };
 
@@ -264,16 +344,18 @@ fn record_chunk(
         if let Ok(mut guard) = log_out.lock() {
             let _ = writeln!(guard, "{}", line);
             let _ = guard.flush();
-            if sync_disk {
+            if should_checkpoint {
                 let _ = guard.sync_data();
             }
         }
     }
 
-    let event_type = if direction == "stdin" {
-        "PTY_INPUT"
-    } else {
-        "PTY_OUTPUT"
-    };
-    let _ = vault.record_event(event_type, &chunk_hash);
+    // Batched checkpoint to HashChain avoids fsync on every single keystroke/4KB chunk
+    if should_checkpoint {
+        if let Ok(stream_sha) = sha256_file(log_path) {
+            let _ = vault.record_event("PTY_CHECKPOINT", &stream_sha);
+        } else {
+            let _ = vault.record_event("PTY_CHECKPOINT", &chunk_hash);
+        }
+    }
 }

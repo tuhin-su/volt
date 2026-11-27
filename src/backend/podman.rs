@@ -81,6 +81,37 @@ pub fn list_available_cdi_specs(extra_dirs: &[String]) -> Vec<PathBuf> {
     found
 }
 
+/// Validate requested CDI devices (e.g. `nvidia.com/gpu=all`) against installed CDI specs.
+pub fn validate_cdi_devices(devices: &[String], extra_dirs: &[String]) -> Result<()> {
+    if devices.is_empty() {
+        return Ok(());
+    }
+    let specs = list_available_cdi_specs(extra_dirs);
+    if specs.is_empty() {
+        bail!("CDI device(s) {:?} requested, but no CDI spec files found in /etc/cdi or /var/run/cdi", devices);
+    }
+    let mut combined = String::new();
+    for sp in &specs {
+        if let Ok(txt) = fs::read_to_string(sp) {
+            combined.push_str(&txt);
+            combined.push('\n');
+        }
+    }
+    for dev in devices {
+        // CDI format: vendor.com/class=name
+        let kind_part = dev.split('=').next().unwrap_or(dev);
+        if !combined.contains(kind_part) {
+            bail!(
+                "Requested CDI device '{}' (kind '{}') was not found in available CDI specs: {:?}",
+                dev,
+                kind_part,
+                specs
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Inspect a `.xz` compressed archive without unpacking it fully to disk:
 /// returns `true` if it contains `manifest.json` or `oci-layout` (an OCI/Docker `save` archive),
 /// or `false` if it is a raw Linux rootfs tarball (handled via `podman import`).
@@ -399,6 +430,8 @@ impl PodmanLauncher {
             args.push("VOLT_PROXY_HOST=127.0.0.1".to_string());
         }
 
+        // Override any image ENTRYPOINT so VOLT proxy shim + interactive shell always execute cleanly
+        args.push("--entrypoint=".to_string());
         args.push(self.image.clone());
 
         if parsed_proxy.is_some() {

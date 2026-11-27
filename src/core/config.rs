@@ -78,7 +78,7 @@ pub struct VoltConfig {
 }
 
 fn default_hardware_profile() -> String {
-    "vm-virtualbox".to_string()
+    "laptop-dell".to_string()
 }
 
 fn default_screenshot_interval_secs() -> u64 {

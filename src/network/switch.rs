@@ -155,6 +155,71 @@ impl VirtualSwitch {
     }
 }
 
+/// Spawn a detached background `volt switch start` daemon so VM1 stopping never tears down
+/// the L2 switch while VM2 / VM3 remain attached. Tracked via `<switch_dir>/<name>.pid`.
+pub fn spawn_detached_switch(name: &str, pcap_out: Option<&Path>) -> Result<PathBuf> {
+    let sock = switch_socket_path(name)?;
+    if VirtualSwitch::is_active(&sock) {
+        return Ok(sock);
+    }
+
+    let exe = std::env::current_exe().context("Cannot resolve current volt executable")?;
+    let mut cmd = Command::new(exe);
+    cmd.args(["switch", "start", name]);
+    if let Some(p) = pcap_out {
+        cmd.arg("--pcap").arg(p);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+
+    let child = cmd.spawn().context("Failed to spawn detached L2 switch daemon")?;
+    let pid_path = sock.with_extension("pid");
+    let _ = fs::write(&pid_path, child.id().to_string());
+
+    for _ in 0..40 {
+        if VirtualSwitch::is_active(&sock) {
+            return Ok(sock);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Ok(sock)
+}
+
+/// Terminate a running detached L2 switch daemon (if active) and remove its socket/pid files.
+pub fn stop_switch_daemon(name: &str) -> Result<bool> {
+    let sock = switch_socket_path(name)?;
+    let pid_path = sock.with_extension("pid");
+    let mut stopped = false;
+
+    if let Ok(pid_str) = fs::read_to_string(&pid_path) {
+        if let Ok(pid) = pid_str.trim().parse::<i32>() {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGTERM,
+            );
+            stopped = true;
+        }
+        let _ = fs::remove_file(&pid_path);
+    }
+    if sock.exists() {
+        let _ = fs::remove_file(&sock);
+        stopped = true;
+    }
+    Ok(stopped)
+}
+
 async fn handle_switch_port(
     port_id: usize,
     stream: UnixStream,

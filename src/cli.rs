@@ -36,8 +36,8 @@ pub enum Commands {
         #[arg(
             short,
             long,
-            default_value = "vm-virtualbox",
-            help = "Hardware profile: vm-virtualbox | laptop-dell | desktop-hp"
+            default_value = "laptop-dell",
+            help = "Hardware profile: laptop-dell | desktop-hp | vm-virtualbox"
         )]
         profile: String,
 
@@ -199,6 +199,9 @@ pub enum Commands {
 
         #[arg(long, help = "Override KVM ephemeral -snapshot mode")]
         snapshot: bool,
+
+        #[arg(long, help = "Trace syscalls inside container via strace (logs/syscalls.trace)")]
+        trace: bool,
     },
 
     #[command(
@@ -247,13 +250,43 @@ pub enum Commands {
         tag: Option<String>,
     },
 
-    #[command(about = "Run static + IOC triage on a case (hashes, entropy, ELF/PE, URLs/IPs)")]
+    #[command(about = "Run static + YARA + IOC triage on a case (hashes, entropy, ELF/PE, URLs/IPs)")]
     Triage {
         #[arg(short, long, help = "Case identifier")]
         case: Option<String>,
 
         #[arg(help = "Case identifier (positional)")]
         case_pos: Option<String>,
+
+        #[arg(long, help = "Optional YARA rules file or directory")]
+        yara: Option<PathBuf>,
+    },
+
+    #[command(about = "Capture raw guest physical RAM ELF core via KVM QMP (Volatility3 compatible)")]
+    Memdump {
+        #[arg(short, long, help = "Active KVM case identifier")]
+        case: Option<String>,
+
+        #[arg(help = "Case identifier (positional)")]
+        case_pos: Option<String>,
+
+        #[arg(short, long, help = "Optional label for memory dump")]
+        label: Option<String>,
+    },
+
+    #[command(about = "Replay recorded PTY terminal session output with timing")]
+    Replay {
+        #[arg(short, long, help = "Case identifier")]
+        case: Option<String>,
+
+        #[arg(help = "Case identifier (positional)")]
+        case_pos: Option<String>,
+
+        #[arg(long, default_value = "primary", help = "Stream name ('primary' or terminal ID)")]
+        stream: String,
+
+        #[arg(long, default_value_t = 1.0, help = "Playback speed multiplier (e.g. 2.0 for 2x, 0 for instant)")]
+        speed: f64,
     },
 
     #[command(about = "Seal the evidence vault and compute cryptographic hash chain")]
@@ -272,6 +305,15 @@ pub enum Commands {
 
         #[arg(long, help = "GPG key ID or email to encrypt/sign with")]
         gpg_key: Option<String>,
+    },
+
+    #[command(about = "Decrypt an at-rest GPG-encrypted case vault back to readable state")]
+    Unseal {
+        #[arg(short, long, help = "Case identifier or directory")]
+        case: Option<String>,
+
+        #[arg(help = "Case identifier (positional)")]
+        case_pos: Option<String>,
     },
 
     #[command(about = "Securely shred and wipe a case directory from disk")]
@@ -293,6 +335,9 @@ pub enum Commands {
 
         #[arg(short, long, help = "Target case or bundle (flag option)")]
         case: Option<PathBuf>,
+
+        #[arg(long, help = "Temporarily decrypt .gpg vault during verification")]
+        decrypt: bool,
     },
 
     #[command(about = "Generate a court-admissible forensic & operational audit report")]
@@ -313,6 +358,9 @@ pub enum Commands {
 
         #[arg(short, long, help = "Custom output path for report")]
         output: Option<PathBuf>,
+
+        #[arg(long, help = "Temporarily decrypt .gpg vault while generating report")]
+        decrypt: bool,
     },
 
     #[command(about = "Show status of cases, active captures, and disk usage")]

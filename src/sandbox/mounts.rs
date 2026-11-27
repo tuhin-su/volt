@@ -836,6 +836,113 @@ esac
     }
 
     fn write_proxy_shims(dir: &Path) -> Result<()> {
+        // -------------------------------------------------------------------
+        // 0. Static C TCP-to-Unix-socket proxy bridge (zero runtime deps: works
+        //    even inside Alpine musl / BusyBox / minimal containers with no python3/bash)
+        // -------------------------------------------------------------------
+        let bridge_c = r#"
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void relay(int a, int b) {
+    struct pollfd fds[2];
+    char buf[16384];
+    fds[0].fd = a; fds[0].events = POLLIN;
+    fds[1].fd = b; fds[1].events = POLLIN;
+    for (;;) {
+        int r = poll(fds, 2, -1);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        for (int i = 0; i < 2; i++) {
+            if (fds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+                int src = fds[i].fd;
+                int dst = fds[1 - i].fd;
+                ssize_t n = read(src, buf, sizeof(buf));
+                if (n <= 0) return;
+                ssize_t off = 0;
+                while (off < n) {
+                    ssize_t w = write(dst, buf + off, (size_t)(n - off));
+                    if (w <= 0) return;
+                    off += w;
+                }
+            }
+        }
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 1;
+    const char *sock_path = argv[1];
+    int port = atoi(argv[2]);
+    signal(SIGCHLD, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN);
+
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) return 1;
+    int yes = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0) return 1;
+    if (listen(srv, 128) != 0) return 1;
+
+    for (;;) {
+        int cli = accept(srv, NULL, NULL);
+        if (cli < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        pid_t pid = fork();
+        if (pid == 0) {
+            close(srv);
+            int u = socket(AF_UNIX, SOCK_STREAM, 0);
+            struct sockaddr_un uaddr;
+            memset(&uaddr, 0, sizeof(uaddr));
+            uaddr.sun_family = AF_UNIX;
+            snprintf(uaddr.sun_path, sizeof(uaddr.sun_path), "%s", sock_path);
+            if (u >= 0 && connect(u, (struct sockaddr *)&uaddr, sizeof(uaddr)) == 0) {
+                relay(cli, u);
+                close(u);
+            }
+            close(cli);
+            _exit(0);
+        }
+        close(cli);
+    }
+    return 0;
+}
+"#;
+        let bridge_c_path = dir.join("volt_bridge.c");
+        fs::write(&bridge_c_path, bridge_c)?;
+        let bridge_bin_path = dir.join("volt-proxy-bridge-bin");
+        if let Ok(st) = std::process::Command::new("gcc")
+            .args(["-static", "-O2", "-s", "-o"])
+            .arg(&bridge_bin_path)
+            .arg(&bridge_c_path)
+            .status()
+        {
+            if !st.success() {
+                let _ = fs::remove_file(&bridge_bin_path);
+            }
+        }
+
         let bridge_script = r#"#!/usr/bin/env python3
 import asyncio, sys
 
@@ -1032,38 +1139,41 @@ int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
 "#;
         Self::write_executable_shim(&dir.join("volt_tproxy.c"), preload_src)?;
 
-        let entry_script = r#"#!/bin/bash
-# VOLT In-Container Proxy Bridge Entrypoint
-# Relays local loopback proxy port inside --unshare-net to host proxy Unix socket
+        let entry_script = r#"#!/bin/sh
+# VOLT In-Container POSIX Proxy Bridge Entrypoint
+# Works in bash, dash, BusyBox ash (Alpine), and minimal rootfs containers.
 SOCK="/run/volt-proxy/proxy.sock"
 PORT="${VOLT_PROXY_PORT:-1080}"
 
-# Block IPv6 inside sandbox netns when writable
 if command -v sysctl >/dev/null 2>&1; then
     sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null 2>&1 || true
     sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
 fi
 
 if [ -S "$SOCK" ]; then
-    if command -v python3 >/dev/null 2>&1; then
+    if [ -x "/volt-shims/volt-proxy-bridge-bin" ]; then
+        /volt-shims/volt-proxy-bridge-bin "$SOCK" "$PORT" >/dev/null 2>&1 &
+        sleep 0.05
+    elif command -v python3 >/dev/null 2>&1; then
         /volt-shims/volt-proxy-bridge "$SOCK" "$PORT" >/dev/null 2>&1 &
-        for _ in $(seq 1 40); do
-            python3 -c "import socket; s=socket.create_connection(('127.0.0.1', int('$PORT')), 0.1); s.close()" 2>/dev/null && break
-            sleep 0.05
-        done
+        sleep 0.2
     elif command -v socat >/dev/null 2>&1; then
         socat "TCP-LISTEN:${PORT},bind=127.0.0.1,fork,reuseaddr" "UNIX-CONNECT:${SOCK}" >/dev/null 2>&1 &
         sleep 0.1
     fi
 fi
 
-# Compile and inject LD_PRELOAD tproxy hook so non-proxy-aware apps cannot bypass proxy
+# Compile and inject LD_PRELOAD tproxy hook when gcc + dynamic linker exist
 TPROXY_SO="/tmp/volt_tproxy_${PORT}.so"
 if [ ! -f "$TPROXY_SO" ] && command -v gcc >/dev/null 2>&1; then
     gcc -shared -fPIC -O2 -o "$TPROXY_SO" /volt-shims/volt_tproxy.c -ldl >/dev/null 2>&1 || true
 fi
 if [ -f "$TPROXY_SO" ]; then
-    export LD_PRELOAD="$TPROXY_SO${LD_PRELOAD:+:$LD_PRELOAD}"
+    if [ -n "$LD_PRELOAD" ]; then
+        export LD_PRELOAD="$TPROXY_SO:$LD_PRELOAD"
+    else
+        export LD_PRELOAD="$TPROXY_SO"
+    fi
 fi
 
 exec "$@"

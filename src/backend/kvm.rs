@@ -18,6 +18,8 @@ pub enum VmNetSpec {
     User,
     /// Restricted user-mode network (-netdev user,restrict=on) forwarding only via host proxy
     Proxy,
+    /// Built-in INetSim-style offline FakeNet sink redirecting ports 80/443/53/21/25/8080 -> host FakeNet
+    Sink,
     /// VOLT userspace L2 virtual Ethernet switch (-netdev stream over Unix socket)
     Switch(String),
     /// Host Linux bridge (-netdev bridge,br=<name>,helper=/usr/lib/qemu/qemu-bridge-helper)
@@ -36,6 +38,8 @@ impl VmNetSpec {
             Ok(Self::User)
         } else if lower == "proxy" {
             Ok(Self::Proxy)
+        } else if lower == "sink" || lower == "fakenet" || lower == "inetsim" {
+            Ok(Self::Sink)
         } else if lower == "switch" {
             Ok(Self::Switch("default".to_string()))
         } else if let Some(name) = s.strip_prefix("switch:") {
@@ -265,11 +269,14 @@ impl KvmLauncher {
             None
         };
 
-        // Write lightweight stdin/stdout <-> Unix proxy forwarder for QEMU guestfwd
+        // Ensure transfer share folder exists for virtio-9p guest exchange
+        fs::create_dir_all(self.case_dir.join("transfer"))?;
+
+        // Write lightweight stdin/stdout <-> Unix forwarder for QEMU guestfwd (proxy & FakeNet sink)
         let fwd_script = self.guestfwd_script_path();
         let proxy_sock = self.case_dir.join("proxy/proxy.sock");
         let py = format!(
-            "#!/usr/bin/env python3\nimport os, selectors, socket, sys\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ns.connect({:?})\ns.setblocking(False)\nos.set_blocking(0, False)\nsel = selectors.DefaultSelector()\nsel.register(0, selectors.EVENT_READ)\nsel.register(s, selectors.EVENT_READ)\nwhile True:\n    for k, _ in sel.select():\n        if k.fileobj == 0:\n            d = os.read(0, 65536)\n            if not d: sys.exit(0)\n            s.sendall(d)\n        else:\n            d = s.recv(65536)\n            if not d: sys.exit(0)\n            os.write(1, d)\n",
+            "#!/usr/bin/env python3\nimport os, selectors, socket, sys\ntarget = sys.argv[1] if len(sys.argv) > 1 else {:?}\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ns.connect(target)\ns.setblocking(False)\nos.set_blocking(0, False)\nsel = selectors.DefaultSelector()\nsel.register(0, selectors.EVENT_READ)\nsel.register(s, selectors.EVENT_READ)\nwhile True:\n    for k, _ in sel.select():\n        if k.fileobj == 0:\n            d = os.read(0, 65536)\n            if not d: sys.exit(0)\n            s.sendall(d)\n        else:\n            d = s.recv(65536)\n            if not d: sys.exit(0)\n            os.write(1, d)\n",
             proxy_sock.to_string_lossy().to_string()
         );
         let _ = fs::write(&fwd_script, py);
@@ -280,6 +287,10 @@ impl KvmLauncher {
         }
 
         Ok((disk_path, cdrom_iso, seed_iso))
+    }
+
+    pub fn transfer_dir(&self) -> PathBuf {
+        self.case_dir.join("transfer")
     }
 
     pub fn guestfwd_script_path(&self) -> PathBuf {
@@ -313,6 +324,13 @@ impl KvmLauncher {
         );
         if !pub_key.is_empty() {
             user_data.push_str(&format!("ssh_authorized_keys:\n  - {}\n", pub_key));
+        }
+        if let Some(proxy_cfg) = ProxyConfig::parse(&self.proxy).ok().flatten() {
+            let guest_proxy_url = format!("{}://10.0.2.250:{}", proxy_cfg.scheme, proxy_cfg.local_port());
+            user_data.push_str(&format!(
+                "write_files:\n  - path: /etc/profile.d/volt-proxy.sh\n    permissions: '0644'\n    content: |\n      export ALL_PROXY={url}\n      export HTTP_PROXY={url}\n      export HTTPS_PROXY={url}\n      export all_proxy={url}\n      export http_proxy={url}\n      export https_proxy={url}\n",
+                url = guest_proxy_url
+            ));
         }
         fs::write(ci_dir.join("user-data"), user_data)?;
 
@@ -358,7 +376,8 @@ impl KvmLauncher {
         if use_kvm && qemu_bin == "qemu-system-x86_64" {
             args.push("-enable-kvm".to_string());
             args.push("-cpu".to_string());
-            args.push("host".to_string());
+            // Hide KVM CPUID hypervisor leaf & bit 31 to resist VM evasion
+            args.push("host,kvm=off,-hypervisor".to_string());
         } else {
             args.push("-accel".to_string());
             args.push("tcg".to_string());
@@ -369,8 +388,15 @@ impl KvmLauncher {
         args.push("-m".to_string());
         args.push(self.options.ram.clone());
 
-        // Hardware Identity Spoofing at Firmware/SMBIOS layer
+        // Hardware Identity Spoofing at Firmware/SMBIOS layer (Types 0, 1, 2, 3)
         if qemu_bin == "qemu-system-x86_64" {
+            args.push("-smbios".to_string());
+            args.push(format!(
+                "type=0,vendor={},version={},date={}",
+                sanitize_smbios(&self.profile.bios_vendor),
+                sanitize_smbios(&self.profile.bios_version),
+                sanitize_smbios(&self.profile.bios_date)
+            ));
             args.push("-smbios".to_string());
             args.push(format!(
                 "type=1,manufacturer={},product={},version={},serial={},uuid={}",
@@ -380,6 +406,32 @@ impl KvmLauncher {
                 sanitize_smbios(&self.profile.product_serial),
                 self.profile.product_uuid
             ));
+            args.push("-smbios".to_string());
+            args.push(format!(
+                "type=2,manufacturer={},product={},version={},serial={}",
+                sanitize_smbios(&self.profile.board_vendor),
+                sanitize_smbios(&self.profile.board_name),
+                sanitize_smbios(&self.profile.board_version),
+                sanitize_smbios(&self.profile.board_serial)
+            ));
+            args.push("-smbios".to_string());
+            args.push(format!(
+                "type=3,manufacturer={},serial={}",
+                sanitize_smbios(&self.profile.board_vendor),
+                sanitize_smbios(&self.profile.product_serial)
+            ));
+        }
+
+        // Virtio-9p shared transfer directory (`mount -t 9p -o trans=virtio volt_transfer /mnt/volt`)
+        let transfer_dir = self.transfer_dir();
+        if transfer_dir.exists() {
+            args.push("-fsdev".to_string());
+            args.push(format!(
+                "local,id=voltfs0,path={},security_model=none",
+                transfer_dir.display()
+            ));
+            args.push("-device".to_string());
+            args.push("virtio-9p-pci,fsdev=voltfs0,mount_tag=volt_transfer".to_string());
         }
 
         // Disk / ISO / Direct Kernel
@@ -496,6 +548,22 @@ impl KvmLauncher {
                         args.push("-netdev".to_string());
                         args.push(netdev);
                     }
+                    VmNetSpec::Sink => {
+                        // INetSim-style offline FakeNet sink: redirect common C2 ports -> fakenet.sock
+                        let fakenet_sock = self.case_dir.join("proxy/fakenet.sock");
+                        let fwd = self.guestfwd_script_path();
+                        let mut netdev = format!("user,id={},restrict=on", net_id);
+                        for port in &[53u16, 80, 443, 8080, 21, 25] {
+                            netdev.push_str(&format!(
+                                ",guestfwd=tcp:10.0.2.250:{}-cmd:{} {}",
+                                port,
+                                fwd.display(),
+                                fakenet_sock.display()
+                            ));
+                        }
+                        args.push("-netdev".to_string());
+                        args.push(netdev);
+                    }
                     VmNetSpec::Switch(name) => {
                         let sock = switch_socket_path(name)?;
                         args.push("-netdev".to_string());
@@ -540,7 +608,7 @@ impl KvmLauncher {
         Ok(args)
     }
 
-    /// Capture guest framebuffer via QMP `screendump` into `screenshots/`.
+    /// Capture guest framebuffer via QMP `screendump` and convert raw PPM -> lossless PNG.
     pub fn qmp_screendump(case_dir: &Path, label: Option<&str>) -> Result<PathBuf> {
         let qmp_sock = case_dir.join("vm/qmp.sock");
         if !qmp_sock.exists() {
@@ -549,6 +617,7 @@ impl KvmLauncher {
         let ts = now_filename_safe();
         let tag = label.unwrap_or("vm");
         let ppm_path = case_dir.join(format!("screenshots/{}_{}.ppm", ts, tag));
+        let png_path = case_dir.join(format!("screenshots/{}_{}.png", ts, tag));
         if let Some(parent) = ppm_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -570,7 +639,49 @@ impl KvmLauncher {
         let mut dump_resp = String::new();
         let _ = reader.read_line(&mut dump_resp);
 
+        if ppm_path.exists() {
+            if ppm_to_png(&ppm_path, &png_path).is_ok() {
+                let _ = fs::remove_file(&ppm_path);
+                return Ok(png_path);
+            }
+        }
         Ok(ppm_path)
+    }
+
+    /// Dump full guest physical RAM into an ELF core file via QMP `dump-guest-memory`
+    /// (compatible with Volatility3 / `strings` / YARA memory analysis).
+    pub fn qmp_memdump(case_dir: &Path, label: Option<&str>) -> Result<PathBuf> {
+        let qmp_sock = case_dir.join("vm/qmp.sock");
+        if !qmp_sock.exists() {
+            bail!("QMP socket not found at {} (is the VM running?)", qmp_sock.display());
+        }
+        let ts = now_filename_safe();
+        let tag = label.unwrap_or("ram");
+        let out_path = case_dir.join(format!("evidence/memdump_{}_{}.elf", ts, tag));
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let mut stream = UnixStream::connect(&qmp_sock)?;
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut greeting = String::new();
+        let _ = reader.read_line(&mut greeting);
+
+        stream.write_all(b"{\"execute\":\"qmp_capabilities\"}\n")?;
+        let mut cap_resp = String::new();
+        let _ = reader.read_line(&mut cap_resp);
+
+        let cmd = format!(
+            "{{\"execute\":\"dump-guest-memory\",\"arguments\":{{\"paging\":false,\"protocol\":\"file:{}\"}}}}\n",
+            out_path.display()
+        );
+        stream.write_all(cmd.as_bytes())?;
+        let mut resp = String::new();
+        let _ = reader.read_line(&mut resp);
+        if resp.contains("\"error\"") {
+            bail!("QMP dump-guest-memory failed: {}", resp.trim());
+        }
+        Ok(out_path)
     }
 
     /// Send graceful ACPI powerdown over QMP.
@@ -717,4 +828,116 @@ fn resolve_vm_image_decompressed(image: &Path) -> Result<PathBuf> {
         bail!("Failed to decompress '{}'", image.display());
     }
     Ok(cached)
+}
+
+/// Convert QEMU QMP binary P6 PPM screenshot into standard lossless PNG (pure Rust, zero external libs).
+fn ppm_to_png(ppm_path: &Path, png_path: &Path) -> Result<()> {
+    let raw = fs::read(ppm_path)?;
+    if !raw.starts_with(b"P6") {
+        bail!("Not a binary P6 PPM");
+    }
+    let mut pos = 2usize;
+    let mut header_tokens = Vec::with_capacity(3);
+    while header_tokens.len() < 3 && pos < raw.len() {
+        while pos < raw.len() && raw[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < raw.len() && raw[pos] == b'#' {
+            while pos < raw.len() && raw[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        let start = pos;
+        while pos < raw.len() && !raw[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if start < pos {
+            header_tokens.push(std::str::from_utf8(&raw[start..pos])?.parse::<u32>()?);
+        }
+    }
+    if header_tokens.len() < 3 || pos >= raw.len() {
+        bail!("Invalid PPM header");
+    }
+    let width = header_tokens[0];
+    let height = header_tokens[1];
+    pos += 1; // single whitespace separator before binary RGB data
+    let pixels = &raw[pos..];
+    let expected = (width as usize) * (height as usize) * 3;
+    if pixels.len() < expected {
+        bail!("Truncated PPM pixel payload");
+    }
+
+    // Build uncompressed PNG scanlines (filter byte 0 + RGB row)
+    let row_bytes = (width as usize) * 3;
+    let mut scanlines = Vec::with_capacity((row_bytes + 1) * (height as usize));
+    for y in 0..(height as usize) {
+        scanlines.push(0u8);
+        let row_start = y * row_bytes;
+        scanlines.extend_from_slice(&pixels[row_start..row_start + row_bytes]);
+    }
+
+    // Wrap scanlines in zlib stored DEFLATE stream (RFC 1950 + RFC 1951)
+    let mut zlib = Vec::with_capacity(scanlines.len() + 64);
+    zlib.push(0x78); // CMF: deflate, 32K window
+    zlib.push(0x01); // FCHECK
+    for (idx, chunk) in scanlines.chunks(65535).enumerate() {
+        let is_last = (idx + 1) * 65535 >= scanlines.len();
+        zlib.push(if is_last { 0x01 } else { 0x00 });
+        let len = chunk.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    zlib.extend_from_slice(&adler32(&scanlines).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 128);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(2); // color type 2 = RGB
+    ihdr.push(0); // compression
+    ihdr.push(0); // filter
+    ihdr.push(0); // interlace
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &zlib);
+    write_png_chunk(&mut png, b"IEND", &[]);
+
+    fs::write(png_path, png)?;
+    Ok(())
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(data);
+    let mut crc_in = Vec::with_capacity(4 + data.len());
+    crc_in.extend_from_slice(tag);
+    crc_in.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_in).to_be_bytes());
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in data {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
 }

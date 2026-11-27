@@ -133,6 +133,7 @@ pub struct ProxyManager {
     pub config: ProxyConfig,
     bridge_running: Arc<AtomicBool>,
     pub socket_path: PathBuf,
+    pub conn_log_path: Option<PathBuf>,
 }
 
 impl ProxyManager {
@@ -140,12 +141,24 @@ impl ProxyManager {
         let proxy_dir = case_dir.join("proxy");
         let _ = fs::create_dir_all(&proxy_dir);
         let socket_path = proxy_dir.join("proxy.sock");
+        let evidence_dir = case_dir.join("evidence");
+        let conn_log_path = if evidence_dir.exists() {
+            Some(evidence_dir.join("proxy_connections.jsonl"))
+        } else {
+            None
+        };
 
         Self {
             config,
             bridge_running: Arc::new(AtomicBool::new(false)),
             socket_path,
+            conn_log_path,
         }
+    }
+
+    pub fn with_conn_log(mut self, path: PathBuf) -> Self {
+        self.conn_log_path = Some(path);
+        self
     }
 
     /// Check whether the upstream proxy is currently accepting TCP connections on the host.
@@ -193,6 +206,7 @@ impl ProxyManager {
         let upstream_port = self.config.port;
         let upstream_auth = self.config.auth.clone();
         let scheme = self.config.scheme.clone();
+        let conn_log = self.conn_log_path.clone();
         let running = Arc::new(AtomicBool::new(true));
         self.bridge_running = running.clone();
 
@@ -205,8 +219,9 @@ impl ProxyManager {
                                 let host = upstream_host.clone();
                                 let auth = upstream_auth.clone();
                                 let sc = scheme.clone();
+                                let clog = conn_log.clone();
                                 tokio::spawn(async move {
-                                    if let Err(e) = handle_client(client, &host, upstream_port, auth.as_deref(), &sc).await {
+                                    if let Err(e) = handle_client(client, &host, upstream_port, auth.as_deref(), &sc, clog.as_deref()).await {
                                         tracing::debug!("Proxy bridge client error: {}", e);
                                     }
                                 });
@@ -248,6 +263,7 @@ async fn handle_client(
     upstream_port: u16,
     upstream_auth: Option<&str>,
     upstream_scheme: &str,
+    conn_log: Option<&Path>,
 ) -> Result<()> {
     let mut first = [0u8; 1];
     let n = client.read(&mut first).await?;
@@ -265,16 +281,59 @@ async fn handle_client(
             upstream_port,
             upstream_auth,
             upstream_scheme,
+            conn_log,
         )
         .await
     } else {
+        // Peek HTTP CONNECT / Host line if HTTP proxy passthrough, without consuming bytes permanently
         let upstream_addr = format_host_port(upstream_host, upstream_port);
         let mut upstream = TcpStream::connect(&upstream_addr)
             .await
             .with_context(|| format!("Cannot reach upstream proxy at {}", upstream_addr))?;
-        upstream.write_all(&first).await?;
+
+        let mut head = Vec::with_capacity(512);
+        head.push(first[0]);
+        if matches!(first[0], b'C' | b'G' | b'P' | b'H' | b'D' | b'O') {
+            let mut extra = [0u8; 511];
+            if let Ok(Ok(m)) = tokio::time::timeout(Duration::from_millis(25), client.read(&mut extra)).await {
+                if m > 0 {
+                    head.extend_from_slice(&extra[..m]);
+                    let txt = String::from_utf8_lossy(&head);
+                    if let Some(line) = txt.lines().next() {
+                        let parts: Vec<&str> = line.split_whitespace().collect();
+                        if parts.len() >= 2 && parts[0].eq_ignore_ascii_case("CONNECT") {
+                            let (h, p) = parts[1].rsplit_once(':').unwrap_or((parts[1], "443"));
+                            log_proxy_connection(conn_log, "http_connect", h, p.parse().unwrap_or(443));
+                        } else if parts.len() >= 2 && (parts[1].starts_with("http://") || parts[1].starts_with("https://")) {
+                            log_proxy_connection(conn_log, "http_proxy", parts[1], 80);
+                        }
+                    }
+                }
+            }
+        } else if first[0] == 0x05 {
+            log_proxy_connection(conn_log, "socks5_passthrough", upstream_host, upstream_port);
+        }
+
+        upstream.write_all(&head).await?;
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
         Ok(())
+    }
+}
+
+fn log_proxy_connection(log_path: Option<&Path>, protocol: &str, target_host: &str, target_port: u16) {
+    let Some(path) = log_path else { return; };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let rec = serde_json::json!({
+        "timestamp": crate::utils::timestamps::now_rfc3339(),
+        "protocol": protocol,
+        "target_host": target_host,
+        "target_port": target_port,
+    });
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        use std::io::Write;
+        let _ = writeln!(f, "{}", rec);
     }
 }
 
@@ -292,6 +351,7 @@ async fn handle_socks5_translation(
     upstream_port: u16,
     upstream_auth: Option<&str>,
     upstream_scheme: &str,
+    conn_log: Option<&Path>,
 ) -> Result<()> {
     // Client greeting already consumed VER=0x05; read NMETHODS + METHODS
     let nmethods = read_byte(&mut client).await? as usize;
@@ -308,6 +368,7 @@ async fn handle_socks5_translation(
     let atyp = read_byte(&mut client).await?;
 
     let (target_host, target_port) = read_socks5_addr(&mut client, atyp).await?;
+    log_proxy_connection(conn_log, upstream_scheme, &target_host, target_port);
 
     if cmd != 0x01 {
         let _ = client

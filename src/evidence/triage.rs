@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::core::case::Case;
 use crate::utils::crypto::sha256_file;
@@ -17,6 +18,8 @@ pub struct TriagedArtifact {
     pub file_type: String,
     pub shannon_entropy: f64,
     pub packed_or_encrypted_suspect: bool,
+    #[serde(default)]
+    pub yara_hits: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,24 +29,30 @@ pub struct TriageReport {
     pub artifacts: Vec<TriagedArtifact>,
     pub extracted_ips: Vec<String>,
     pub extracted_urls: Vec<String>,
+    pub extracted_domains: Vec<String>,
     pub high_entropy_alerts: usize,
+    pub yara_matches: usize,
 }
 
 impl TriageReport {
-    /// Analyze dropped files in `overlay/upper`, terminal streams, and PCAPs to compute
-    /// entropy, binary magic types (ELF/PE/script), and extract network IOCs (IPs, URLs).
-    pub fn analyze_case(case: &Case) -> Result<Self> {
+    /// Analyze dropped files in `overlay/upper` + `transfer/` + `evidence/memdump_*.elf`,
+    /// run optional YARA CLI / built-in YARA-lite signatures, and extract IPs/URLs/domains
+    /// across terminal streams, `proxy_connections.jsonl`, `fakenet_requests.jsonl`, and PCAPs.
+    pub fn analyze_case_with_yara(case: &Case, yara_rules: Option<&Path>) -> Result<Self> {
         let mut artifacts = Vec::new();
         let mut ips = BTreeSet::new();
         let mut urls = BTreeSet::new();
+        let mut domains = BTreeSet::new();
 
-        // 1. Scan dropped / modified files inside sandbox overlay/upper
-        let upper = case.overlay_upper_dir();
-        if upper.exists() {
-            scan_payload_dir(&upper, &upper, &mut artifacts)?;
+        for (label, dir) in &[
+            ("/root", case.overlay_upper_dir()),
+            ("/transfer", case.dir.join("transfer")),
+        ] {
+            if dir.exists() {
+                scan_payload_dir(label, dir, dir, &mut artifacts, yara_rules)?;
+            }
         }
 
-        // 2. Scan terminal streams (decoding hex chunks) and PCAP strings for IOCs
         let ev_dir = case.evidence_dir();
         if ev_dir.exists() {
             if let Ok(entries) = fs::read_dir(&ev_dir) {
@@ -54,6 +63,9 @@ impl TriageReport {
                             if let Ok(text) = fs::read_to_string(&p) {
                                 for line in text.lines() {
                                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                                        if v.get("direction").and_then(|d| d.as_str()) == Some("stdin_redacted") {
+                                            continue;
+                                        }
                                         if let Some(hx) = v.get("data_hex").and_then(|d| d.as_str()) {
                                             if let Ok(raw) = hex::decode(hx) {
                                                 let decoded = String::from_utf8_lossy(&raw);
@@ -63,6 +75,37 @@ impl TriageReport {
                                     }
                                 }
                             }
+                        } else if name == "proxy_connections.jsonl" {
+                            if let Ok(text) = fs::read_to_string(&p) {
+                                for line in text.lines() {
+                                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                                        if let Some(host) = v.get("target_host").and_then(|d| d.as_str()) {
+                                            if host.parse::<std::net::Ipv4Addr>().is_ok() {
+                                                ips.insert(host.to_string());
+                                            } else if !host.is_empty() {
+                                                domains.insert(host.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if name == "fakenet_requests.jsonl" {
+                            if let Ok(text) = fs::read_to_string(&p) {
+                                extract_iocs_from_text(&text, &mut ips, &mut urls);
+                            }
+                        } else if name.starts_with("memdump_") && name.ends_with(".elf") {
+                            let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                            let sha = sha256_file(&p).unwrap_or_default();
+                            let hits = scan_file_yara(&p, yara_rules);
+                            artifacts.push(TriagedArtifact {
+                                path: format!("evidence/{}", name),
+                                size_bytes: size,
+                                sha256: sha,
+                                file_type: "QEMU Guest RAM ELF Core".to_string(),
+                                shannon_entropy: 0.0,
+                                packed_or_encrypted_suspect: false,
+                                yara_hits: hits,
+                            });
                         }
                     }
                 }
@@ -88,6 +131,7 @@ impl TriageReport {
             .iter()
             .filter(|a| a.packed_or_encrypted_suspect)
             .count();
+        let yara_matches = artifacts.iter().map(|a| a.yara_hits.len()).sum();
 
         Ok(Self {
             case_name: case.metadata.case_name.clone(),
@@ -95,8 +139,14 @@ impl TriageReport {
             artifacts,
             extracted_ips: ips.into_iter().collect(),
             extracted_urls: urls.into_iter().collect(),
+            extracted_domains: domains.into_iter().collect(),
             high_entropy_alerts,
+            yara_matches,
         })
+    }
+
+    pub fn analyze_case(case: &Case) -> Result<Self> {
+        Self::analyze_case_with_yara(case, None)
     }
 
     pub fn save(&self, case: &Case) -> Result<PathBuf> {
@@ -109,7 +159,13 @@ impl TriageReport {
     }
 }
 
-fn scan_payload_dir(root: &Path, current: &Path, out: &mut Vec<TriagedArtifact>) -> Result<()> {
+fn scan_payload_dir(
+    label: &str,
+    root: &Path,
+    current: &Path,
+    out: &mut Vec<TriagedArtifact>,
+    yara_rules: Option<&Path>,
+) -> Result<()> {
     for entry in fs::read_dir(current)?.flatten() {
         let p = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
@@ -117,9 +173,8 @@ fn scan_payload_dir(root: &Path, current: &Path, out: &mut Vec<TriagedArtifact>)
             continue;
         }
         if p.is_dir() {
-            scan_payload_dir(root, &p, out)?;
+            scan_payload_dir(label, root, &p, out, yara_rules)?;
         } else if p.is_file() {
-            // Skip tiny VOLT shell dotfiles
             if matches!(
                 name.as_str(),
                 ".bashrc" | ".volt_env" | ".volt_env_sync" | ".volt_history" | ".Xauthority"
@@ -139,9 +194,13 @@ fn scan_payload_dir(root: &Path, current: &Path, out: &mut Vec<TriagedArtifact>)
             let file_type = classify_magic(&buf);
             let entropy = shannon_entropy(&buf);
             let packed = entropy >= 7.0 && !matches!(file_type.as_str(), "GZIP/Archive" | "XZ");
+            let mut yara_hits = scan_bytes_builtin_signatures(&buf);
+            if let Some(rules) = yara_rules {
+                yara_hits.extend(run_yara_cli(&p, rules));
+            }
             let rel = p
                 .strip_prefix(root)
-                .map(|r| format!("/root/{}", r.to_string_lossy()))
+                .map(|r| format!("{}/{}", label, r.to_string_lossy()))
                 .unwrap_or_else(|_| p.to_string_lossy().to_string());
 
             out.push(TriagedArtifact {
@@ -151,10 +210,60 @@ fn scan_payload_dir(root: &Path, current: &Path, out: &mut Vec<TriagedArtifact>)
                 file_type,
                 shannon_entropy: (entropy * 1000.0).round() / 1000.0,
                 packed_or_encrypted_suspect: packed,
+                yara_hits,
             });
         }
     }
     Ok(())
+}
+
+fn scan_file_yara(path: &Path, yara_rules: Option<&Path>) -> Vec<String> {
+    let mut hits = Vec::new();
+    if let Some(rules) = yara_rules {
+        hits.extend(run_yara_cli(path, rules));
+    }
+    if let Ok(mut f) = File::open(path) {
+        let mut buf = vec![0u8; 4 * 1024 * 1024];
+        if let Ok(n) = f.read(&mut buf) {
+            buf.truncate(n);
+            hits.extend(scan_bytes_builtin_signatures(&buf));
+        }
+    }
+    hits
+}
+
+fn run_yara_cli(target: &Path, rules: &Path) -> Vec<String> {
+    if !rules.exists() {
+        return Vec::new();
+    }
+    let Ok(out) = Command::new("yara").arg("-r").arg(rules).arg(target).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_whitespace().next().map(|r| format!("yara:{}", r)))
+        .collect()
+}
+
+/// Built-in YARA-lite static signatures for common offensive/malware/anti-VM indicators.
+pub fn scan_bytes_builtin_signatures(bytes: &[u8]) -> Vec<String> {
+    let signatures: &[(&str, &[u8])] = &[
+        ("builtin:UPX_Packer", b"UPX!"),
+        ("builtin:AntiVM_KVM_CPUID", b"KVMKVMKVM"),
+        ("builtin:AntiVM_VBox_Str", b"VBoxGuest"),
+        ("builtin:ReverseShell_DevTcp", b"/dev/tcp/"),
+        ("builtin:LD_PRELOAD_Hook", b"LD_PRELOAD"),
+        ("builtin:Ptrace_AntiDebug", b"PTRACE_TRACEME"),
+        ("builtin:CobaltStrike_Pipe", b"\\\\.\\pipe\\MSSE-"),
+    ];
+    signatures
+        .iter()
+        .filter(|(_, pat)| bytes.windows(pat.len()).any(|w| w == *pat))
+        .map(|(name, _)| (*name).to_string())
+        .collect()
 }
 
 pub fn classify_magic(bytes: &[u8]) -> String {
@@ -231,7 +340,6 @@ pub fn extract_iocs_from_text(text: &str, ips: &mut BTreeSet<String>, urls: &mut
                 }
             }
         }
-        // Check IPv4 (filtering out obvious loopback 127.0.0.1 and 0.0.0.0)
         if let Ok(ip) = tok.parse::<std::net::Ipv4Addr>() {
             if !ip.is_unspecified() && !ip.is_loopback() {
                 ips.insert(ip.to_string());

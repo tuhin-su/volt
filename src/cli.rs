@@ -37,7 +37,7 @@ pub enum Commands {
             short,
             long,
             default_value = "laptop-dell",
-            help = "Hardware profile: laptop-dell | desktop-hp | vm-virtualbox"
+            help = "Hardware profile: laptop-dell | desktop-hp | workstation-lenovo | vm-virtualbox"
         )]
         profile: String,
 
@@ -399,10 +399,7 @@ pub enum Commands {
         output: Option<PathBuf>,
     },
 
-    #[command(
-        about = "Manage and inspect shared environment variables across terminal sessions",
-        alias = "environment"
-    )]
+    #[command(about = "Manage and inspect shared environment variables across terminal sessions", alias = "environment")]
     Env {
         #[arg(short, long, help = "Case identifier")]
         case: Option<String>,
@@ -427,6 +424,54 @@ pub enum Commands {
 
         #[arg(long, help = "Output variables in shell export format")]
         export: bool,
+    },
+
+    #[command(about = "Automated one-command sample detonation (stage -> isolate/trace -> PCAP/FakeNet -> triage -> MITRE/STIX -> report -> seal)")]
+    Detonate {
+        #[arg(help = "Sample file or executable to detonate inside an isolated box")]
+        sample: PathBuf,
+
+        #[arg(short, long, help = "Custom case identifier (auto-generated if omitted)")]
+        case: Option<String>,
+
+        #[arg(short = 'b', long, default_value = "sandbox", help = "Execution backend: sandbox | podman | kvm")]
+        backend: String,
+
+        #[arg(long, help = "Container image (for podman) or base VM disk (for kvm)")]
+        image: Option<String>,
+
+        #[arg(short = 'p', long, default_value = "laptop-dell", help = "Hardware spoof profile")]
+        profile: String,
+
+        #[arg(short = 'x', long, help = "Optional upstream proxy URL (or omit for headless FakeNet/unshare isolation)")]
+        proxy: Option<String>,
+
+        #[arg(long, default_value_t = 25, help = "Maximum detonation timeout in seconds")]
+        timeout: u64,
+
+        #[arg(long, help = "Optional YARA rules file or directory for triage")]
+        yara: Option<PathBuf>,
+
+        #[arg(long, help = "Override command executed inside sandbox/container")]
+        cmd: Option<String>,
+
+        #[arg(long, help = "Trace syscalls via strace (logs/syscalls.trace)")]
+        trace: bool,
+
+        #[arg(long, help = "Encrypt case at rest after sealing")]
+        encrypt: bool,
+    },
+
+    #[command(about = "Compare artifacts, IOCs, MITRE ATT&CK techniques, and risk score between two cases")]
+    Diff {
+        #[arg(help = "Baseline case ID or directory")]
+        case_a: String,
+
+        #[arg(help = "Target case ID or directory")]
+        case_b: String,
+
+        #[arg(long, help = "Output comparison in JSON format")]
+        json: bool,
     },
 }
 

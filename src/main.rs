@@ -222,6 +222,7 @@ async fn main() -> Result<()> {
                 vm_display,
                 snapshot,
                 trace,
+                None,
             )
             .await?;
         }
@@ -346,6 +347,42 @@ async fn main() -> Result<()> {
                 json,
                 export,
             )?;
+        }
+        Commands::Detonate {
+            sample,
+            case,
+            backend,
+            image,
+            profile,
+            proxy,
+            timeout,
+            yara,
+            cmd,
+            trace,
+            encrypt,
+        } => {
+            handle_detonate(
+                &config,
+                &sample,
+                case,
+                &backend,
+                image,
+                &profile,
+                proxy,
+                timeout,
+                yara.as_deref(),
+                cmd,
+                trace,
+                encrypt,
+            )
+            .await?;
+        }
+        Commands::Diff {
+            case_a,
+            case_b,
+            json,
+        } => {
+            handle_diff(&config, &case_a, &case_b, json)?;
         }
     }
 
@@ -509,6 +546,7 @@ async fn handle_start(
     vm_display_override: Option<String>,
     snapshot_override: bool,
     trace_syscalls: bool,
+    user_command: Option<&str>,
 ) -> Result<()> {
     let case_dir = find_case_dir(config, case_name);
     let mut case = Case::open(&case_dir)?;
@@ -671,7 +709,7 @@ async fn handle_start(
                 .with_ephemeral(ephemeral);
             let bwrap_args = launcher.build_bwrap_args_with_seccomp(
                 &mounts,
-                None,
+                user_command,
                 seccomp_fd.as_ref().map(|f| f.as_raw_fd()),
             );
             seccomp_fd_guard = seccomp_fd;
@@ -732,6 +770,9 @@ async fn handle_start(
             ) {
                 Ok(code) => code,
                 Err(e) => {
+                    if user_command.is_some() {
+                        bail!("Aborted scripted execution because sandbox namespace isolation failed: {}", e);
+                    }
                     tracing::warn!("bwrap container launch error: {}", e);
                     println!("\n[VOLT] Falling back to direct instrumented shell...");
                     pty_recorder.run_session(&["/bin/bash".to_string()], vault.clone())?
@@ -778,7 +819,7 @@ async fn handle_start(
                 pm_opts.clone(),
             )
             .with_proxy(&case.metadata.proxy);
-            let run_args = launcher.build_run_args(&mounts, None);
+            let run_args = launcher.build_run_args(&mounts, user_command);
 
             let cname_for_hook = case_name.to_string();
             let pcaps_for_hook = case.pcaps_dir();
@@ -1183,11 +1224,17 @@ fn handle_snapshot(config: &VoltConfig, case_name: &str, action: &str, tag: Opti
 fn handle_triage(config: &VoltConfig, case_name: &str, yara: Option<&Path>) -> Result<()> {
     let case_dir = find_case_dir(config, case_name);
     let case = Case::open(&case_dir)?;
-    let report = TriageReport::analyze_case_with_yara(&case, yara)?;
+    let mut report = TriageReport::analyze_case_with_yara(&case, yara)?;
     let out_path = report.save(&case)?;
 
     if let Ok(vault) = EvidenceVault::open(&case) {
         let _ = vault.record_file(&out_path, "TRIAGE_REPORT");
+        if let Some(ref stix_p) = report.stix_bundle_path {
+            let sp = Path::new(stix_p);
+            if sp.exists() {
+                let _ = vault.record_file(sp, "STIX2_BUNDLE");
+            }
+        }
     }
 
     println!("🔬 VOLT Artifact & Behavioral Triage Complete");
@@ -1200,15 +1247,37 @@ fn handle_triage(config: &VoltConfig, case_name: &str, yara: Option<&Path>) -> R
     println!("  Extracted URLs:      {}", report.extracted_urls.len());
     println!("  Extracted Domains:   {}", report.extracted_domains.len());
     println!("  Executed Binaries:   {}", report.executed_commands.len());
+    println!("  MITRE ATT&CK IDs:    {}", report.mitre_techniques.len());
     println!("  Output JSON:         {}", out_path.display());
+    if let Some(ref stix) = report.stix_bundle_path {
+        println!("  STIX 2.1 Bundle:     {}", stix);
+    }
+    if let Some(ref pcap) = report.pcap_summary {
+        println!(
+            "  PCAP Analysis:       {} packets, {} flows, {} TLS/JA3, {} beacon suspects",
+            pcap.total_packets,
+            pcap.unique_flows.len(),
+            pcap.tls_ja3_fingerprints.len(),
+            pcap.beacon_suspects.len()
+        );
+    }
 
+    for m in &report.mitre_techniques {
+        println!("  🎯 MITRE {} ({}): {} — {}", m.id, m.tactic, m.name, m.evidence);
+    }
     for f in &report.behavioral_findings {
         println!("  • Finding: {}", f);
     }
 
     for a in &report.artifacts {
-        if a.packed_or_encrypted_suspect {
+        if a.packed_or_encrypted_suspect || !a.packed_sections.is_empty() {
             println!("  ⚠️  HIGH ENTROPY ({:.2}): {} [{}]", a.shannon_entropy, a.path, a.file_type);
+        }
+        if !a.suspicious_imports.is_empty() {
+            println!("  🧬 Suspicious APIs ({}): {}", a.path, a.suspicious_imports.join(", "));
+        }
+        if !a.decoded_obfuscated_iocs.is_empty() {
+            println!("  🔓 Decoded XOR/B64 ({}): {}", a.path, a.decoded_obfuscated_iocs.join("; "));
         }
         for hit in &a.yara_hits {
             println!("  🚨 YARA HIT ({}): {}", hit, a.path);
@@ -1816,5 +1885,300 @@ fn save_env_file(path: &Path, vars: &std::collections::BTreeMap<String, String>)
         content.push_str(&format!("export {}={}\n", k, escape_shell_arg(v)));
     }
     std::fs::write(path, content)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_detonate(
+    config: &VoltConfig,
+    sample: &Path,
+    custom_case: Option<String>,
+    backend_str: &str,
+    image: Option<String>,
+    profile_name: &str,
+    proxy: Option<String>,
+    timeout_secs: u64,
+    yara: Option<&Path>,
+    cmd_override: Option<String>,
+    trace_syscalls: bool,
+    encrypt: bool,
+) -> Result<()> {
+    if !sample.exists() {
+        bail!("Sample file '{}' does not exist", sample.display());
+    }
+    let backend_kind = BackendKind::parse(backend_str)?;
+    let stem = sample
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sample")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect::<String>();
+    let case_name = custom_case.unwrap_or_else(|| {
+        format!(
+            "DETONATE-{}-{}",
+            stem,
+            chrono::Utc::now().format("%Y%m%d_%H%M%S")
+        )
+    });
+
+    let limits = ResourceLimits {
+        max_ram: Some("2G".to_string()),
+        max_cpu: Some("2".to_string()),
+        max_pids: Some(256),
+        timeout_secs: Some(timeout_secs),
+    };
+
+    let sandbox_opts = if backend_kind == BackendKind::Sandbox {
+        Some(SandboxOptions {
+            headless: true,
+            ephemeral: false,
+            limits: limits.clone(),
+        })
+    } else {
+        None
+    };
+
+    let podman_opts = if backend_kind == BackendKind::Podman {
+        if image.is_none() {
+            bail!("'volt detonate --backend podman' requires --image <image>");
+        }
+        Some(PodmanOptions {
+            cdi_devices: Vec::new(),
+            cdi_dirs: Vec::new(),
+            headless: true,
+            ephemeral: false,
+            memory: Some("2G".to_string()),
+            cpus: Some("2".to_string()),
+            pids_limit: Some(256),
+            timeout_secs: Some(timeout_secs),
+        })
+    } else {
+        None
+    };
+
+    let vm_net_specs = if backend_kind == BackendKind::Kvm {
+        if proxy.is_some() {
+            vec!["proxy".to_string()]
+        } else {
+            vec!["sink".to_string()]
+        }
+    } else {
+        Vec::new()
+    };
+
+    let kvm_opts = if backend_kind == BackendKind::Kvm {
+        if image.is_none() {
+            bail!("'volt detonate --backend kvm' requires --image <qcow2/img/iso>");
+        }
+        Some(KvmOptions {
+            vcpus: 2,
+            ram: "2048M".to_string(),
+            disk_size: None,
+            display: "none".to_string(),
+            kernel: None,
+            initrd: None,
+            append: None,
+            snapshot: true,
+            net_specs: vm_net_specs.clone(),
+            cloud_init: false,
+            ssh_port: None,
+            accel: None,
+            arch: "x86_64".to_string(),
+            timeout_secs: Some(timeout_secs),
+        })
+    } else {
+        None
+    };
+
+    println!("🧨 VOLT Automated Detonation Pipeline Starting");
+    println!("  Sample:  {}", sample.display());
+    println!("  Case:    {}", case_name);
+    println!("  Backend: {}", backend_kind.as_str().to_uppercase());
+
+    handle_init(
+        config,
+        &case_name,
+        "AutoDetonate",
+        profile_name,
+        "malware",
+        proxy.clone(),
+        backend_kind.clone(),
+        image,
+        sandbox_opts,
+        podman_opts,
+        kvm_opts,
+        encrypt,
+        None,
+        None,
+        None,
+    )?;
+
+    let case_dir = find_case_dir(config, &case_name);
+    let fname = sample
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("sample.bin");
+
+    // Stage sample in transfer/ and overlay/upper/ (chmod 0755)
+    let transfer_dst = case_dir.join("transfer").join(fname);
+    std::fs::create_dir_all(case_dir.join("transfer"))?;
+    std::fs::copy(sample, &transfer_dst)?;
+
+    let staged_root = case_dir.join("overlay/upper").join(fname);
+    std::fs::copy(sample, &staged_root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staged_root, std::fs::Permissions::from_mode(0o755));
+    }
+
+    let exec_cmd = cmd_override.unwrap_or_else(|| format!("/root/{}", fname));
+    let start_res = handle_start(
+        config,
+        &case_name,
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+        true,
+        false,
+        Some(timeout_secs),
+        vm_net_specs,
+        Some("none".to_string()),
+        true,
+        trace_syscalls,
+        Some(&exec_cmd),
+    )
+    .await;
+
+    if let Err(e) = start_res {
+        tracing::warn!("Detonation runtime ended early ({}); continuing post-run triage", e);
+        println!("⚠️  Runtime notice: {} — continuing automated forensic triage...", e);
+    }
+
+    handle_triage(config, &case_name, yara)?;
+    handle_report(config, &case_name, "markdown", None, false)?;
+    handle_report(config, &case_name, "html", None, false)?;
+    handle_seal(config, &case_name, encrypt, None)?;
+
+    println!("\n🏁 Automated Detonation Complete for '{}'", case_name);
+    Ok(())
+}
+
+fn load_or_analyze_triage(config: &VoltConfig, target: &str) -> Result<TriageReport> {
+    let p = PathBuf::from(target);
+    let case_dir = if p.is_dir() && p.join("case.json").exists() {
+        p
+    } else {
+        find_case_dir(config, target)
+    };
+    let case = Case::open(&case_dir)?;
+    let cached = case
+        .reports_dir()
+        .join(format!("{}_triage.json", case.metadata.case_name));
+    if cached.exists() {
+        if let Ok(content) = std::fs::read_to_string(&cached) {
+            if let Ok(rep) = serde_json::from_str::<TriageReport>(&content) {
+                return Ok(rep);
+            }
+        }
+    }
+    TriageReport::analyze_case(&case)
+}
+
+fn handle_diff(config: &VoltConfig, case_a: &str, case_b: &str, json_out: bool) -> Result<()> {
+    let rep_a = load_or_analyze_triage(config, case_a)?;
+    let rep_b = load_or_analyze_triage(config, case_b)?;
+
+    let a_files: std::collections::BTreeMap<&str, &str> = rep_a
+        .artifacts
+        .iter()
+        .map(|a| (a.path.as_str(), a.sha256.as_str()))
+        .collect();
+    let b_files: std::collections::BTreeMap<&str, &str> = rep_b
+        .artifacts
+        .iter()
+        .map(|a| (a.path.as_str(), a.sha256.as_str()))
+        .collect();
+
+    let mut new_artifacts = Vec::new();
+    let mut modified_artifacts = Vec::new();
+    for (path, sha) in &b_files {
+        match a_files.get(path) {
+            None => new_artifacts.push(path.to_string()),
+            Some(old_sha) if old_sha != sha => modified_artifacts.push(path.to_string()),
+            _ => {}
+        }
+    }
+
+    let diff_vec = |a: &[String], b: &[String]| -> Vec<String> {
+        let set_a: std::collections::BTreeSet<&str> = a.iter().map(|s| s.as_str()).collect();
+        b.iter()
+            .filter(|s| !set_a.contains(s.as_str()))
+            .cloned()
+            .collect()
+    };
+
+    let new_ips = diff_vec(&rep_a.extracted_ips, &rep_b.extracted_ips);
+    let new_domains = diff_vec(&rep_a.extracted_domains, &rep_b.extracted_domains);
+    let new_urls = diff_vec(&rep_a.extracted_urls, &rep_b.extracted_urls);
+    let new_cmds = diff_vec(&rep_a.executed_commands, &rep_b.executed_commands);
+
+    let mitre_a: std::collections::BTreeSet<&str> =
+        rep_a.mitre_techniques.iter().map(|m| m.id.as_str()).collect();
+    let new_mitre: Vec<String> = rep_b
+        .mitre_techniques
+        .iter()
+        .filter(|m| !mitre_a.contains(m.id.as_str()))
+        .map(|m| format!("{} ({})", m.id, m.name))
+        .collect();
+
+    let score_delta = (rep_b.risk_score as i16) - (rep_a.risk_score as i16);
+
+    if json_out {
+        let out = serde_json::json!({
+            "baseline_case": rep_a.case_name,
+            "target_case": rep_b.case_name,
+            "baseline_verdict": rep_a.verdict,
+            "target_verdict": rep_b.verdict,
+            "baseline_risk_score": rep_a.risk_score,
+            "target_risk_score": rep_b.risk_score,
+            "risk_score_delta": score_delta,
+            "new_artifacts": new_artifacts,
+            "modified_artifacts": modified_artifacts,
+            "new_ips": new_ips,
+            "new_domains": new_domains,
+            "new_urls": new_urls,
+            "new_executed_commands": new_cmds,
+            "new_mitre_techniques": new_mitre,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
+    println!("⚖️  VOLT Case Behavioral & Artifact Diff");
+    println!(
+        "  Baseline ({}): {} (score {}/100)",
+        rep_a.case_name, rep_a.verdict, rep_a.risk_score
+    );
+    println!(
+        "  Target   ({}): {} (score {}/100, delta {:+})",
+        rep_b.case_name, rep_b.verdict, rep_b.risk_score, score_delta
+    );
+    println!("  New Dropped Files:     {}", new_artifacts.len());
+    for f in &new_artifacts {
+        println!("    + {}", f);
+    }
+    println!("  Modified Files:        {}", modified_artifacts.len());
+    for f in &modified_artifacts {
+        println!("    ~ {}", f);
+    }
+    println!("  New Contacted IPs:     {:?}", new_ips);
+    println!("  New Contacted Domains: {:?}", new_domains);
+    println!("  New Contacted URLs:    {:?}", new_urls);
+    println!("  New Executed Binaries: {:?}", new_cmds);
+    println!("  New MITRE ATT&CK IDs:  {:?}", new_mitre);
     Ok(())
 }

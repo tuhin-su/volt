@@ -1,11 +1,13 @@
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::sync::{mpsc, Mutex};
@@ -50,6 +52,7 @@ pub struct VoltVmGateway {
     fakenet_sock: PathBuf,
     fakenet_tls_sock: PathBuf,
     conn_log_path: PathBuf,
+    pcap_path: PathBuf,
     ssh_port: Option<u16>,
     running: Arc<AtomicBool>,
 }
@@ -68,6 +71,7 @@ impl VoltVmGateway {
             fakenet_sock: case_dir.join("proxy/fakenet.sock"),
             fakenet_tls_sock: case_dir.join("proxy/fakenet_tls.sock"),
             conn_log_path: case_dir.join("evidence/proxy_connections.jsonl"),
+            pcap_path: case_dir.join("pcaps/vm_gateway.pcap"),
             ssh_port,
             running: Arc::new(AtomicBool::new(false)),
         }
@@ -80,6 +84,8 @@ impl VoltVmGateway {
         if self.socket_path.exists() {
             let _ = fs::remove_file(&self.socket_path);
         }
+
+        let pcap_writer = init_gateway_pcap_writer(&self.pcap_path);
 
         let listener = std::os::unix::net::UnixListener::bind(&self.socket_path)
             .with_context(|| format!("Failed to bind VM gateway socket {}", self.socket_path.display()))?;
@@ -106,10 +112,11 @@ impl VoltVmGateway {
                             let fs_sock = fakenet_sock.clone();
                             let fts = fakenet_tls_sock.clone();
                             let cl = conn_log.clone();
+                            let pw = pcap_writer.clone();
                             let run_ref = running.clone();
                             tokio::spawn(async move {
                                 let _ = run_gateway_connection(
-                                    stream, m, ps, fs_sock, fts, cl, ssh_port, run_ref,
+                                    stream, m, ps, fs_sock, fts, cl, pw, ssh_port, run_ref,
                                 ).await;
                             });
                         }
@@ -147,14 +154,19 @@ async fn run_gateway_connection(
     fakenet_sock: PathBuf,
     fakenet_tls_sock: PathBuf,
     conn_log: PathBuf,
+    pcap_writer: Option<Arc<StdMutex<File>>>,
     ssh_port: Option<u16>,
     running: Arc<AtomicBool>,
 ) -> Result<()> {
     let (mut reader, mut writer) = stream.into_split();
     let (tx_frame, mut rx_frame) = mpsc::unbounded_channel::<Vec<u8>>();
 
+    let pw_tx = pcap_writer.clone();
     let write_task = tokio::spawn(async move {
         while let Some(frame) = rx_frame.recv().await {
+            if let Some(ref pw) = pw_tx {
+                write_pcap_packet(pw, &frame);
+            }
             let hdr = (frame.len() as u32).to_be_bytes();
             if writer.write_all(&hdr).await.is_err() || writer.write_all(&frame).await.is_err() {
                 break;
@@ -207,6 +219,9 @@ async fn run_gateway_connection(
         let mut frame = vec![0u8; flen];
         if reader.read_exact(&mut frame).await.is_err() {
             break;
+        }
+        if let Some(ref pw) = pcap_writer {
+            write_pcap_packet(pw, &frame);
         }
 
         let mut src_mac = [0u8; 6];
@@ -276,8 +291,14 @@ async fn run_gateway_connection(
                             )
                             .await;
                             if !domain.is_empty() {
-                                log_gateway_event(&conn_log, "dns_udp", &domain, 53);
-                                let _ = qtype;
+                                let qlabel = match qtype {
+                                    1 => "dns_udp_A",
+                                    15 => "dns_udp_MX",
+                                    16 => "dns_udp_TXT",
+                                    28 => "dns_udp_AAAA",
+                                    _ => "dns_udp",
+                                };
+                                log_gateway_event(&conn_log, qlabel, &domain, 53);
                             }
                             if let Some(dns_rep) = dns_resp_opt {
                                 let udp_rep = build_udp_segment(53, sport, dst_ip, src_ip, &dns_rep);
@@ -316,17 +337,6 @@ async fn run_gateway_connection(
                             if target_host == "10.0.2.250" && mode == GatewayMode::FakeNetSink {
                                 target_host = "fakenet.local".to_string();
                             }
-
-                            let target_sock = match mode {
-                                GatewayMode::TransparentProxy => proxy_sock.clone(),
-                                GatewayMode::FakeNetSink => {
-                                    if matches!(dport, 443 | 8443) && fakenet_tls_sock.exists() {
-                                        fakenet_tls_sock.clone()
-                                    } else {
-                                        fakenet_sock.clone()
-                                    }
-                                }
-                            };
 
                             let proto_label = match mode {
                                 GatewayMode::TransparentProxy => "vm_gw_socks5",
@@ -367,11 +377,18 @@ async fn run_gateway_connection(
                             let tx_f = tx_frame.clone();
                             let sess_clone = tcp_sessions.clone();
                             let t_clone = tuple.clone();
+                            let ps_clone = proxy_sock.clone();
+                            let fs_clone = fakenet_sock.clone();
+                            let fts_clone = fakenet_tls_sock.clone();
+                            let cl_clone = conn_log.clone();
                             tokio::spawn(async move {
                                 let _ = bridge_tcp_session(
                                     t_clone,
                                     src_mac,
-                                    target_sock,
+                                    ps_clone,
+                                    fs_clone,
+                                    fts_clone,
+                                    cl_clone,
                                     m_clone,
                                     target_host,
                                     dport,
@@ -442,7 +459,10 @@ async fn run_gateway_connection(
 async fn bridge_tcp_session(
     tuple: TcpTuple,
     guest_mac: [u8; 6],
-    upstream_unix: PathBuf,
+    proxy_sock: PathBuf,
+    fakenet_sock: PathBuf,
+    fakenet_tls_sock: PathBuf,
+    conn_log: PathBuf,
     mode: GatewayMode,
     target_host: String,
     target_port: u16,
@@ -450,6 +470,106 @@ async fn bridge_tcp_session(
     tx_frame: mpsc::UnboundedSender<Vec<u8>>,
     sessions: Arc<Mutex<HashMap<TcpTuple, TcpSessionState>>>,
 ) -> Result<()> {
+    let mut initial_chunk: Option<Vec<u8>> = None;
+
+    let upstream_unix = match mode {
+        GatewayMode::TransparentProxy => {
+            if let Ok(Some(first)) = tokio::time::timeout(
+                std::time::Duration::from_millis(120),
+                rx_from_guest.recv(),
+            )
+            .await
+            {
+                if let Some((sni_opt, ja3)) = extract_tls_client_hello(&first) {
+                    let sni_label = sni_opt.unwrap_or_else(|| target_host.clone());
+                    log_gateway_event(
+                        &conn_log,
+                        "tls_client_hello",
+                        &format!("{} ja3_sha8={}", sni_label, ja3),
+                        target_port,
+                    );
+                }
+                initial_chunk = Some(first);
+            }
+            proxy_sock
+        }
+        GatewayMode::FakeNetSink => {
+            // Peek first client payload so ANY TLS port (443, 8443, 4443, 9443, ...) auto-routes to TLS sidecar,
+            // while server-banner protocols (SMTP 25/587, FTP 21, POP3 110) emit a realistic banner right away.
+            if matches!(target_port, 21 | 25 | 110 | 587) {
+                let banner: &[u8] = match target_port {
+                    21 => b"220 ProFTPD Server ready.\r\n",
+                    25 | 587 => b"220 mail.corp.local ESMTP Postfix\r\n",
+                    110 => b"+OK Dovecot ready.\r\n",
+                    _ => b"+OK VOLT-FakeNet\r\n",
+                };
+                if let Some((seq_now, ack_now)) = {
+                    let mut guard = sessions.lock().await;
+                    guard.get_mut(&tuple).map(|st| {
+                        let s = st.gw_seq;
+                        st.gw_seq = st.gw_seq.wrapping_add(banner.len() as u32);
+                        (s, st.guest_seq)
+                    })
+                } {
+                    let seg = build_tcp_segment(
+                        tuple.dst_port,
+                        tuple.src_port,
+                        tuple.dst_ip,
+                        tuple.src_ip,
+                        seq_now,
+                        ack_now,
+                        0x18,
+                        banner,
+                    );
+                    let _ = tx_frame.send(build_ipv4_packet(
+                        GW_MAC,
+                        guest_mac,
+                        tuple.dst_ip,
+                        tuple.src_ip,
+                        6,
+                        &seg,
+                    ));
+                }
+                fakenet_sock
+            } else {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    rx_from_guest.recv(),
+                )
+                .await
+                {
+                    Ok(Some(first)) => {
+                        let is_tls = if let Some((sni_opt, ja3)) = extract_tls_client_hello(&first) {
+                            let sni_label = sni_opt.unwrap_or_else(|| target_host.clone());
+                            log_gateway_event(
+                                &conn_log,
+                                "tls_client_hello",
+                                &format!("{} ja3_sha8={}", sni_label, ja3),
+                                target_port,
+                            );
+                            true
+                        } else {
+                            false
+                        };
+                        initial_chunk = Some(first);
+                        if is_tls && fakenet_tls_sock.exists() {
+                            fakenet_tls_sock
+                        } else {
+                            fakenet_sock
+                        }
+                    }
+                    _ => {
+                        if matches!(target_port, 443 | 8443) && fakenet_tls_sock.exists() {
+                            fakenet_tls_sock
+                        } else {
+                            fakenet_sock
+                        }
+                    }
+                }
+            }
+        }
+    };
+
     let mut up = match UnixStream::connect(&upstream_unix).await {
         Ok(s) => s,
         Err(e) => {
@@ -462,6 +582,13 @@ async fn bridge_tcp_session(
         if socks5_unix_connect(&mut up, &target_host, target_port).await.is_err() {
             send_rst(&tuple, guest_mac, &tx_frame, &sessions).await;
             bail!("SOCKS5 gateway connect failed for {}:{}", target_host, target_port);
+        }
+    }
+
+    if let Some(first) = initial_chunk {
+        if up.write_all(&first).await.is_err() {
+            send_rst(&tuple, guest_mac, &tx_frame, &sessions).await;
+            return Ok(());
         }
     }
 
@@ -763,22 +890,51 @@ async fn handle_dns_udp_query(
     let synth_ip = [198, 18, ((idx >> 8) as u8), (idx as u8)];
     dns_map.lock().await.insert(synth_ip, domain.clone());
 
-    let mut rep = Vec::with_capacity(q_end + 16);
+    let mut rep = Vec::with_capacity(q_end + 64);
     rep.extend_from_slice(&txid);
     rep.extend_from_slice(&[0x81, 0x80]); // Standard query response, no error
     rep.extend_from_slice(&[0x00, 0x01]); // QDCOUNT = 1
-    rep.extend_from_slice(if qtype == 1 { &[0x00, 0x01] } else { &[0x00, 0x00] }); // ANCOUNT
+    let ancount = if matches!(qtype, 1 | 15 | 16 | 28) { 1u16 } else { 0u16 };
+    rep.extend_from_slice(&ancount.to_be_bytes());
     rep.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // NS/AR = 0
     rep.extend_from_slice(&data[12..q_end]);
-    if qtype == 1 {
-        rep.extend_from_slice(&[
-            0xc0, 0x0c, // name pointer
-            0x00, 0x01, // A
-            0x00, 0x01, // IN
-            0x00, 0x00, 0x00, 0x3c, // TTL 60
-            0x00, 0x04, // RDLEN 4
-        ]);
-        rep.extend_from_slice(&synth_ip);
+    match qtype {
+        1 => {
+            // A record -> synthetic 198.18.X.Y
+            rep.extend_from_slice(&[
+                0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04,
+            ]);
+            rep.extend_from_slice(&synth_ip);
+        }
+        28 => {
+            // AAAA record -> synthetic fd00:198:18::X:Y
+            rep.extend_from_slice(&[
+                0xc0, 0x0c, 0x00, 0x1c, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x10,
+                0xfd, 0x00, 0x01, 0x98, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                synth_ip[0], synth_ip[1], synth_ip[2], synth_ip[3],
+            ]);
+        }
+        16 => {
+            // TXT record -> synthetic SPF/status string
+            let txt = b"v=spf1 ~all";
+            let rdlen = (1 + txt.len()) as u16;
+            rep.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c]);
+            rep.extend_from_slice(&rdlen.to_be_bytes());
+            rep.push(txt.len() as u8);
+            rep.extend_from_slice(txt);
+        }
+        15 => {
+            // MX record -> preference 10, mail.<domain>
+            let mut mx_name = vec![4u8];
+            mx_name.extend_from_slice(b"mail");
+            mx_name.extend_from_slice(&[0xc0, 0x0c]); // pointer to domain
+            let rdlen = (2 + mx_name.len()) as u16;
+            rep.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x0f, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c]);
+            rep.extend_from_slice(&rdlen.to_be_bytes());
+            rep.extend_from_slice(&10u16.to_be_bytes());
+            rep.extend_from_slice(&mx_name);
+        }
+        _ => {}
     }
     (domain, qtype, Some(rep))
 }
@@ -921,4 +1077,124 @@ fn log_gateway_event(path: &Path, protocol: &str, host: &str, port: u16) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{}", rec);
     }
+}
+
+/// Create/open a standard libpcap (LINKTYPE_ETHERNET = 1) capture file for live KVM gateway traffic.
+fn init_gateway_pcap_writer(path: &Path) -> Option<Arc<StdMutex<File>>> {
+    if let Some(p) = path.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    let need_hdr = fs::metadata(path).map(|m| m.len() < 24).unwrap_or(true);
+    let mut f = OpenOptions::new().create(true).append(true).open(path).ok()?;
+    if need_hdr {
+        // Libpcap global header: magic 0xa1b2c3d4, ver 2.4, zone 0, sigfigs 0, snaplen 65535, linktype 1
+        let mut hdr = Vec::with_capacity(24);
+        hdr.extend_from_slice(&0xa1b2_c3d4u32.to_le_bytes());
+        hdr.extend_from_slice(&2u16.to_le_bytes());
+        hdr.extend_from_slice(&4u16.to_le_bytes());
+        hdr.extend_from_slice(&0i32.to_le_bytes());
+        hdr.extend_from_slice(&0u32.to_le_bytes());
+        hdr.extend_from_slice(&65535u32.to_le_bytes());
+        hdr.extend_from_slice(&1u32.to_le_bytes());
+        let _ = f.write_all(&hdr);
+        let _ = f.flush();
+    }
+    Some(Arc::new(StdMutex::new(f)))
+}
+
+fn write_pcap_packet(writer: &Arc<StdMutex<File>>, frame: &[u8]) {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let ts_sec = dur.as_secs() as u32;
+    let ts_usec = dur.subsec_micros();
+    let cap_len = (frame.len().min(65535)) as u32;
+    if let Ok(mut f) = writer.lock() {
+        let _ = f.write_all(&ts_sec.to_le_bytes());
+        let _ = f.write_all(&ts_usec.to_le_bytes());
+        let _ = f.write_all(&cap_len.to_le_bytes());
+        let _ = f.write_all(&(frame.len() as u32).to_le_bytes());
+        let _ = f.write_all(&frame[..cap_len as usize]);
+    }
+}
+
+/// Extract SNI hostname and short JA3-style TLS ClientHello fingerprint (SHA-256 prefix)
+/// from a raw TLS ClientHello record without external dependencies.
+pub fn extract_tls_client_hello(data: &[u8]) -> Option<(Option<String>, String)> {
+    if data.len() < 44 || data[0] != 0x16 || data[1] != 0x03 || data[5] != 0x01 {
+        return None;
+    }
+    // Handshake starts at offset 5: type(1), len(3), client_version(2), random(32)
+    let client_ver = u16::from_be_bytes([data[9], data[10]]);
+    let mut pos = 43usize;
+    if pos >= data.len() {
+        return None;
+    }
+    let sid_len = data[pos] as usize;
+    pos += 1 + sid_len;
+    if pos + 2 > data.len() {
+        return None;
+    }
+    let cs_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+    pos += 2;
+    if pos + cs_len > data.len() {
+        return None;
+    }
+    let mut ciphers = Vec::new();
+    for c in data[pos..pos + cs_len].chunks_exact(2) {
+        let code = u16::from_be_bytes([c[0], c[1]]);
+        if !is_grease(code) {
+            ciphers.push(code.to_string());
+        }
+    }
+    pos += cs_len;
+    if pos >= data.len() {
+        return None;
+    }
+    let comp_len = data[pos] as usize;
+    pos += 1 + comp_len;
+    if pos + 2 > data.len() {
+        return None;
+    }
+    let ext_total = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+    pos += 2;
+    let ext_end = (pos + ext_total).min(data.len());
+
+    let mut exts = Vec::new();
+    let mut sni: Option<String> = None;
+
+    while pos + 4 <= ext_end {
+        let ext_type = u16::from_be_bytes([data[pos], data[pos + 1]]);
+        let ext_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+        pos += 4;
+        if pos + ext_len > ext_end {
+            break;
+        }
+        if !is_grease(ext_type) {
+            exts.push(ext_type.to_string());
+        }
+        if ext_type == 0x0000 && ext_len >= 5 {
+            // server_name extension
+            let sni_data = &data[pos..pos + ext_len];
+            if sni_data.len() >= 5 && sni_data[2] == 0x00 {
+                let name_len = u16::from_be_bytes([sni_data[3], sni_data[4]]) as usize;
+                if 5 + name_len <= sni_data.len() {
+                    let s = String::from_utf8_lossy(&sni_data[5..5 + name_len]).to_string();
+                    if !s.is_empty() {
+                        sni = Some(s);
+                    }
+                }
+            }
+        }
+        pos += ext_len;
+    }
+
+    let ja3_raw = format!("{},{},{}", client_ver, ciphers.join("-"), exts.join("-"));
+    let digest = Sha256::digest(ja3_raw.as_bytes());
+    let ja3_short = hex::encode(&digest[..8]);
+    Some((sni, ja3_short))
+}
+
+fn is_grease(v: u16) -> bool {
+    (v & 0x0f0f) == 0x0a0a && ((v >> 8) == (v & 0xff))
 }

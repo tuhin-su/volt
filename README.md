@@ -4,8 +4,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](https://www.rust-lang.org)
 
-> **A forensic-grade sandboxed execution environment for Cybersecurity Investigations, Red Teaming, Incident Response, and Malware Analysis.**  
-> *Features 5-layer kernel isolation, deceptive hardware spoofing, multi-terminal workflows, wire-speed packet capture, always-on session recording, and court-admissible cryptographic hash chains.*
+> **A forensic-grade isolated execution environment for Cybersecurity Investigations, Red Teaming, Incident Response, and Malware Analysis.**  
+> *Supports 3 execution backends (`sandbox` bwrap/seccomp, `podman` OCI/CDI, and `kvm` QEMU with bare-metal SMBIOS), a transparent L2/L3 VM Gateway & TLS FakeNet sink, wire-speed PCAP recording & JA3/beacon triage, PE/ELF/XOR/YARA/MITRE/STIX 2.1 analysis, one-command `volt detonate`, `volt diff`, and court-admissible SHA-256 hash chains with at-rest GPG encryption.*
+
+> [!TIP]
+> **Looking for the full 20-command User Manual?** See the **[Complete Operator Reference & User Manual](docs/USER_MANUAL.md)** (covering `sandbox`/`podman`/`kvm`, `switch:`/`br:`/`tap:`/`proxy`/`sink` networking, `detonate`, `diff`, `triage`, `memdump`, `seal`/`unseal`, and security boundary guidelines).
 
 ---
 

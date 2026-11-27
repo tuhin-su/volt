@@ -164,9 +164,51 @@ impl HardwareProfile {
 
         match name_or_path {
             "vm-virtualbox" | "virtualbox" | "vbox" => Ok(Self::virtualbox()),
-            "laptop-dell" | "dell" => Ok(Self::dell_latitude()),
+            "laptop-dell" | "dell" | "baremetal-dell" | "baremetal" | "workstation" => {
+                Ok(Self::dell_latitude())
+            }
             "desktop-hp" | "hp" => Ok(Self::hp_elitedesk()),
-            _ => Ok(Self::virtualbox()),
+            "workstation-lenovo" | "lenovo" | "thinkpad" => Ok(Self::lenovo_thinkpad()),
+            _ => {
+                tracing::warn!(
+                    "Unknown hardware profile '{}'; defaulting to realistic 'laptop-dell' bare-metal profile",
+                    name_or_path
+                );
+                Ok(Self::dell_latitude())
+            }
+        }
+    }
+
+    /// Create standard Lenovo ThinkPad T14 workstation template
+    pub fn lenovo_thinkpad() -> Self {
+        let rand_hex = Uuid::new_v4().simple().to_string();
+        let mac = format!(
+            "00:2b:67:{}:{}:{}",
+            &rand_hex[0..2],
+            &rand_hex[2..4],
+            &rand_hex[4..6]
+        );
+        Self {
+            name: "workstation-lenovo".to_string(),
+            hostname: format!("LT-ENG-{}", &rand_hex[0..6].to_uppercase()),
+            machine_id: Uuid::new_v4().simple().to_string(),
+            os_name: "Ubuntu 24.04.1 LTS".to_string(),
+            os_version: "24.04".to_string(),
+            product_name: "21AHCTO1WW".to_string(),
+            product_version: "ThinkPad T14 Gen 3".to_string(),
+            product_serial: format!("PF{}", &rand_hex[0..6].to_uppercase()),
+            product_uuid: Uuid::new_v4().to_string(),
+            board_vendor: "LENOVO".to_string(),
+            board_name: "21AHCTO1WW".to_string(),
+            board_version: "SDK0T76463 WIN".to_string(),
+            board_serial: format!("L1HF{}", &rand_hex[0..7].to_uppercase()),
+            bios_vendor: "LENOVO".to_string(),
+            bios_version: "N3MET21W (1.20 )".to_string(),
+            bios_date: "08/14/2024".to_string(),
+            chassis_type: "10".to_string(),
+            cpu_model: "12th Gen Intel(R) Core(TM) i7-1260P".to_string(),
+            cpu_cores: 8,
+            mac_address: mac,
         }
     }
 

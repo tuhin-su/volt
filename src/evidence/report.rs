@@ -158,7 +158,62 @@ impl ReportGenerator {
                     doc.push_str(&format!("| **Verdict** | **{}** (Risk Score: **{}/100**) |\n", tr.verdict, tr.risk_score));
                     doc.push_str(&format!("| **High-Entropy Packed Suspects** | {} |\n", tr.high_entropy_alerts));
                     doc.push_str(&format!("| **YARA Signature Matches** | {} |\n", tr.yara_matches));
-                    doc.push_str(&format!("| **Network IOCs (IPs / Domains / URLs)** | {} IPs, {} Domains, {} URLs |\n\n", tr.extracted_ips.len(), tr.extracted_domains.len(), tr.extracted_urls.len()));
+                    doc.push_str(&format!("| **Network IOCs (IPs / Domains / URLs)** | {} IPs, {} Domains, {} URLs |\n", tr.extracted_ips.len(), tr.extracted_domains.len(), tr.extracted_urls.len()));
+                    if let Some(ref stix) = tr.stix_bundle_path {
+                        doc.push_str(&format!("| **STIX 2.1 IOC Bundle** | `{}` |\n", stix));
+                    }
+                    doc.push_str("\n");
+
+                    if !tr.mitre_techniques.is_empty()
+                        || tr.pcap_summary.is_some()
+                        || !tr.attack_timeline.is_empty()
+                    {
+                        doc.push_str("## 3d. MITRE ATT&CK Mapping, PCAP Flows & Attack Timeline\n\n");
+                        if !tr.mitre_techniques.is_empty() {
+                            doc.push_str("### MITRE ATT&CK Techniques\n\n");
+                            doc.push_str("| ID | Tactic | Technique | Observed Evidence |\n");
+                            doc.push_str("|:---:|---|---|---|\n");
+                            for m in &tr.mitre_techniques {
+                                doc.push_str(&format!(
+                                    "| **{}** | {} | {} | `{}` |\n",
+                                    m.id, m.tactic, m.name, m.evidence
+                                ));
+                            }
+                            doc.push_str("\n");
+                        }
+                        if let Some(ref pcap) = tr.pcap_summary {
+                            doc.push_str(&format!(
+                                "### Deep PCAP Telemetry ({} packets, {} flows)\n\n",
+                                pcap.total_packets,
+                                pcap.unique_flows.len()
+                            ));
+                            if !pcap.tls_ja3_fingerprints.is_empty() {
+                                doc.push_str(&format!(
+                                    "- **TLS ClientHello / JA3:** {}\n",
+                                    pcap.tls_ja3_fingerprints.join(", ")
+                                ));
+                            }
+                            if !pcap.beacon_suspects.is_empty() {
+                                doc.push_str(&format!(
+                                    "- **Periodic C2 Beacon Alerts:** {}\n",
+                                    pcap.beacon_suspects.join(", ")
+                                ));
+                            }
+                            doc.push_str("\n");
+                        }
+                        if !tr.attack_timeline.is_empty() {
+                            doc.push_str("### Correlated Multi-Source Attack Timeline\n\n");
+                            doc.push_str("| Timestamp | Source | Category | Details |\n");
+                            doc.push_str("|---|---|---|---|\n");
+                            for ev in tr.attack_timeline.iter().take(40) {
+                                doc.push_str(&format!(
+                                    "| `{}` | `{}` | `{}` | `{}` |\n",
+                                    ev.timestamp, ev.source, ev.category, ev.summary
+                                ));
+                            }
+                            doc.push_str("\n");
+                        }
+                    }
                 }
             }
         }

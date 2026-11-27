@@ -248,8 +248,8 @@ fi
         // 6. Cross-terminal shared environment manager (volt-env, env-share)
         Self::write_env_shim(&shim_bin_dir)?;
 
-        // 7. In-container Tor forwarder and bridge entrypoint shims
-        Self::write_tor_shims(&shim_bin_dir)?;
+        // 7. In-container proxy forwarder and bridge entrypoint shims
+        Self::write_proxy_shims(&shim_bin_dir)?;
 
         // Prepare clean interactive root environment (.bashrc)
         let root_dir = case_dir.join("overlay/upper");
@@ -506,10 +506,18 @@ trap '__volt_sync_env' DEBUG
                  unset SESSION_MANAGER\n\
                  for bin in {bin_list}; do\n\
                      if [ -x \"$bin\" ] && [ \"$bin\" != \"$0\" ]; then\n\
+                         if [ -n \"$VOLT_PROXY\" ]; then\n\
+                             CHROME_PROXY=$(printf '%s' \"$VOLT_PROXY\" | sed 's#^socks5h://#socks5://#')\n\
+                             exec \"$bin\" --no-sandbox --disable-dev-shm-usage --proxy-server=\"$CHROME_PROXY\" --host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1\" \"$@\"\n\
+                         fi\n\
                          exec \"$bin\" --no-sandbox --disable-dev-shm-usage \"$@\"\n\
                      fi\n\
                  done\n\
                  NEW_PATH=$(echo \"$PATH\" | tr ':' '\\n' | grep -v \"/volt-shims\" | paste -sd:)\n\
+                 if [ -n \"$VOLT_PROXY\" ]; then\n\
+                     CHROME_PROXY=$(printf '%s' \"$VOLT_PROXY\" | sed 's#^socks5h://#socks5://#')\n\
+                     PATH=\"$NEW_PATH\" exec {name} --no-sandbox --disable-dev-shm-usage --proxy-server=\"$CHROME_PROXY\" --host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE 127.0.0.1\" \"$@\"\n\
+                 fi\n\
                  PATH=\"$NEW_PATH\" exec {name} --no-sandbox --disable-dev-shm-usage \"$@\"\n"
             )
         };
@@ -827,7 +835,7 @@ esac
         Ok(())
     }
 
-    fn write_tor_shims(dir: &Path) -> Result<()> {
+    fn write_proxy_shims(dir: &Path) -> Result<()> {
         let bridge_script = r#"#!/usr/bin/env python3
 import asyncio, sys
 
@@ -835,20 +843,27 @@ async def pipe(r, w):
     try:
         while True:
             d = await r.read(65536)
-            if not d: break
-            w.write(d); await w.drain()
-    except Exception: pass
+            if not d:
+                break
+            w.write(d)
+            await w.drain()
+    except Exception:
+        pass
     finally:
-        try: w.close()
-        except Exception: pass
+        try:
+            w.close()
+        except Exception:
+            pass
 
 async def handle(cr, cw, unix_path):
     try:
         ur, uw = await asyncio.open_unix_connection(unix_path)
     except Exception:
         if not cw.is_closing():
-            try: cw.close()
-            except Exception: pass
+            try:
+                cw.close()
+            except Exception:
+                pass
         return
     await asyncio.gather(pipe(cr, uw), pipe(ur, cw), return_exceptions=True)
 
@@ -863,23 +878,28 @@ async def main():
 if __name__ == '__main__':
     asyncio.run(main())
 "#;
-        Self::write_executable_shim(&dir.join("volt-tor-bridge"), bridge_script)?;
+        Self::write_executable_shim(&dir.join("volt-proxy-bridge"), bridge_script)?;
 
         let entry_script = r#"#!/bin/bash
-# VOLT In-Container Tor Bridge Entrypoint
-# Relays loopback SOCKS port inside --unshare-net to host Tor Unix socket
-SOCK="/run/qube-tor/socks.sock"
+# VOLT In-Container Proxy Bridge Entrypoint
+# Relays local loopback proxy port inside --unshare-net to host proxy Unix socket
+SOCK="/run/volt-proxy/proxy.sock"
+PORT="${VOLT_PROXY_PORT:-1080}"
 if [ -S "$SOCK" ]; then
-    /volt-shims/volt-tor-bridge "$SOCK" 9050 >/dev/null 2>&1 &
-    /volt-shims/volt-tor-bridge "$SOCK" 19050 >/dev/null 2>&1 &
-    for _ in $(seq 1 40); do
-        python3 -c "import socket; s=socket.create_connection(('127.0.0.1', 9050), 0.1); s.close()" 2>/dev/null && break
-        sleep 0.05
-    done
+    if command -v python3 >/dev/null 2>&1; then
+        /volt-shims/volt-proxy-bridge "$SOCK" "$PORT" >/dev/null 2>&1 &
+        for _ in $(seq 1 40); do
+            python3 -c "import socket; s=socket.create_connection(('127.0.0.1', int('$PORT')), 0.1); s.close()" 2>/dev/null && break
+            sleep 0.05
+        done
+    elif command -v socat >/dev/null 2>&1; then
+        socat "TCP-LISTEN:${PORT},bind=127.0.0.1,fork,reuseaddr" "UNIX-CONNECT:${SOCK}" >/dev/null 2>&1 &
+        sleep 0.1
+    fi
 fi
 exec "$@"
 "#;
-        Self::write_executable_shim(&dir.join("volt-tor-entry.sh"), entry_script)?;
+        Self::write_executable_shim(&dir.join("volt-proxy-entry.sh"), entry_script)?;
 
         Ok(())
     }

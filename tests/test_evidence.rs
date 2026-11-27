@@ -17,7 +17,7 @@ fn test_case_init_and_genesis() {
         Some("DOJ-Cyber".to_string()),
         Some("WARRANT-2026-99A".to_string()),
         Some("EVID-001".to_string()),
-        Some("tor".to_string()),
+        Some("none".to_string()),
     )
     .unwrap();
 
@@ -167,7 +167,7 @@ fn test_report_with_short_payload_hashes() {
         None,
         None,
         None,
-        Some("tor".to_string()),
+        Some("none".to_string()),
     )
     .unwrap();
 
@@ -217,4 +217,129 @@ fn test_sudo_user_case_resolution() {
     let path = volt::core::config::expand_tilde("~/.cases/test");
     assert!(path.to_string_lossy().contains(".cases/test"));
     std::env::remove_var("SUDO_USER");
+}
+
+#[test]
+fn test_proxy_config_parsing() {
+    use volt::network::ProxyConfig;
+
+    assert_eq!(ProxyConfig::parse("none").unwrap(), None);
+    assert_eq!(ProxyConfig::parse("NONE").unwrap(), None);
+    assert_eq!(ProxyConfig::parse("").unwrap(), None);
+    assert_eq!(ProxyConfig::parse("system").unwrap(), None);
+
+    let socks = ProxyConfig::parse("socks5h://127.0.0.1:9050")
+        .unwrap()
+        .unwrap();
+    assert_eq!(socks.scheme, "socks5h");
+    assert_eq!(socks.host, "127.0.0.1");
+    assert_eq!(socks.port, 9050);
+    assert_eq!(socks.local_port(), 9050);
+    assert_eq!(socks.local_proxy_url(), "socks5h://127.0.0.1:9050");
+
+    let http_auth = ProxyConfig::parse("http://alice:secret@10.0.0.5:8080/")
+        .unwrap()
+        .unwrap();
+    assert_eq!(http_auth.scheme, "http");
+    assert_eq!(http_auth.auth.as_deref(), Some("alice:secret"));
+    assert_eq!(http_auth.host, "10.0.0.5");
+    assert_eq!(http_auth.port, 8080);
+    assert_eq!(
+        http_auth.local_proxy_url(),
+        "http://alice:secret@127.0.0.1:8080"
+    );
+
+    let low_port = ProxyConfig::parse("http://192.168.1.2:80").unwrap().unwrap();
+    assert_eq!(low_port.port, 80);
+    assert_eq!(low_port.local_port(), 18080);
+    assert_eq!(low_port.local_proxy_url(), "http://127.0.0.1:18080");
+
+    let bare = ProxyConfig::parse("127.0.0.1:1080").unwrap().unwrap();
+    assert_eq!(bare.scheme, "socks5h");
+    assert_eq!(bare.port, 1080);
+
+    assert!(ProxyConfig::parse("ftp://127.0.0.1:21").is_err());
+    assert!(ProxyConfig::parse("http://127.0.0.1:0").is_err());
+    assert!(ProxyConfig::parse("http://127.0.0.1").is_err());
+}
+
+#[test]
+fn test_sandbox_proxy_vs_system_network_isolation() {
+    let tmp = tempdir().unwrap();
+    let profile = HardwareProfile::virtualbox();
+    let mounts = volt::sandbox::SandboxMounts::prepare(tmp.path(), &profile).unwrap();
+
+    // 1. Proxy = none -> system network (no proxy bridge, no resolv.conf mask)
+    let launcher_sys = volt::sandbox::SandboxLauncher::new(tmp.path(), profile.clone())
+        .with_proxy("none");
+    let args_sys = launcher_sys.build_bwrap_args(&mounts, None);
+    assert!(!args_sys.iter().any(|a| a == "/run/volt-proxy"));
+    assert!(!args_sys.iter().any(|a| a == "/volt-shims/volt-proxy-entry.sh"));
+    assert!(!args_sys.iter().any(|a| a == "VOLT_PROXY"));
+    if !nix::unistd::geteuid().is_root() {
+        assert!(args_sys.iter().any(|a| a == "--share-net"));
+    } else {
+        assert!(!args_sys.iter().any(|a| a == "--unshare-net"));
+    }
+
+    // 2. Proxy = http://127.0.0.1:8080 -> isolated network (no host interfaces) + proxy bridge
+    let launcher_proxy = volt::sandbox::SandboxLauncher::new(tmp.path(), profile)
+        .with_proxy("http://127.0.0.1:8080");
+    let args_proxy = launcher_proxy.build_bwrap_args(&mounts, None);
+    assert!(!args_proxy.iter().any(|a| a == "--share-net"));
+    if nix::unistd::geteuid().is_root() {
+        assert!(args_proxy.iter().any(|a| a == "--unshare-net"));
+    }
+    assert!(args_proxy.iter().any(|a| a == "/run/volt-proxy"));
+    assert!(args_proxy.iter().any(|a| a == "/volt-shims/volt-proxy-entry.sh"));
+    assert!(args_proxy.iter().any(|a| a == "HTTP_PROXY"));
+    assert!(args_proxy.iter().any(|a| a == "HTTPS_PROXY"));
+    assert!(args_proxy.iter().any(|a| a == "ALL_PROXY"));
+    assert!(args_proxy.iter().any(|a| a == "http://127.0.0.1:8080"));
+    assert!(args_proxy.windows(2).any(|w| w[0] == "/dev/null" && w[1] == "/etc/resolv.conf"));
+
+    // Proxy shims exist
+    assert!(tmp.path().join("shims/bin/volt-proxy-bridge").exists());
+    assert!(tmp.path().join("shims/bin/volt-proxy-entry.sh").exists());
+    assert!(!tmp.path().join("shims/bin/volt-tor-bridge").exists());
+    assert!(!tmp.path().join("shims/bin/volt-tor-entry.sh").exists());
+}
+
+#[tokio::test]
+async fn test_proxy_manager_unix_to_tcp_bridge() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, UnixStream};
+    use volt::network::{ProxyConfig, ProxyManager};
+
+    // Start a mock upstream TCP echo server
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = sock.read(&mut buf).await {
+                let _ = sock.write_all(&buf[..n]).await;
+            }
+        }
+    });
+
+    let tmp = tempdir().unwrap();
+    let cfg = ProxyConfig::parse(&format!("socks5h://127.0.0.1:{}", port))
+        .unwrap()
+        .unwrap();
+    let mut pm = ProxyManager::new(tmp.path(), cfg);
+    assert!(pm.is_upstream_reachable());
+
+    let sock_path = pm.start_bridge().unwrap();
+    assert!(sock_path.exists());
+
+    // Connect through the Unix socket bridge and verify bidirectional relay
+    let mut client = UnixStream::connect(&sock_path).await.unwrap();
+    client.write_all(b"VOLT_PROXY_OK").await.unwrap();
+    let mut resp = [0u8; 13];
+    client.read_exact(&mut resp).await.unwrap();
+    assert_eq!(&resp, b"VOLT_PROXY_OK");
+
+    pm.stop();
+    assert!(!sock_path.exists());
 }

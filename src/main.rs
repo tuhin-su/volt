@@ -10,7 +10,7 @@ use volt::core::config::VoltConfig;
 use volt::core::session::SessionInfo;
 use volt::evidence::{EvidenceManifest, EvidenceVault, HashChain, ReportGenerator};
 use volt::hwgen::HardwareProfile;
-use volt::network::TcpdumpManager;
+use volt::network::{ProxyConfig, ProxyManager, TcpdumpManager};
 use volt::recorder::PtyRecorder;
 use volt::sandbox::{Preflight, SandboxLauncher, SandboxMounts};
 use volt::screenshot::{IntervalScreenshotWorker, ScreenshotEngine};
@@ -48,7 +48,7 @@ async fn main() -> Result<()> {
             investigator,
             profile,
             mode,
-            gateway,
+            proxy,
             agency,
             warrant,
             evidence_id,
@@ -60,7 +60,7 @@ async fn main() -> Result<()> {
                 &investigator,
                 &profile,
                 &mode,
-                &gateway,
+                proxy,
                 agency,
                 warrant,
                 evidence_id,
@@ -70,10 +70,10 @@ async fn main() -> Result<()> {
             case,
             case_pos,
             profile,
-            gateway,
+            proxy,
         } => {
             let case_name = resolve_case(case, case_pos)?;
-            handle_start(&config, &case_name, profile, gateway).await?;
+            handle_start(&config, &case_name, profile, proxy).await?;
         }
         Commands::Join {
             case,
@@ -225,11 +225,18 @@ fn handle_init(
     investigator: &str,
     profile_name: &str,
     mode: &str,
-    gateway: &str,
+    proxy: Option<String>,
     agency: Option<String>,
     warrant: Option<String>,
     evidence_id: Option<String>,
 ) -> Result<()> {
+    let proxy_raw = proxy.unwrap_or_else(|| config.default_proxy.clone());
+    let parsed_proxy = ProxyConfig::parse(&proxy_raw)?;
+    let proxy_stored = match parsed_proxy {
+        Some(ref cfg) => cfg.raw.clone(),
+        None => "none".to_string(),
+    };
+
     let profile = HardwareProfile::load_or_preset(profile_name)?;
     let base_dir = if std::fs::create_dir_all(&config.cases_dir).is_ok() {
         config.cases_dir.clone()
@@ -248,7 +255,7 @@ fn handle_init(
         agency,
         warrant,
         evidence_id,
-        Some(gateway.to_string()),
+        Some(proxy_stored),
     )?;
 
     // Save hardware profile into case directory
@@ -266,10 +273,14 @@ fn handle_init(
         "  Operation Mode:   {}",
         case.metadata.operation_mode.to_uppercase()
     );
-    println!(
-        "  Gateway Mode:     {}",
-        case.metadata.gateway.to_uppercase()
-    );
+    if let Some(ref cfg) = parsed_proxy {
+        println!(
+            "  Network Proxy:    {} (isolated: no host interfaces visible)",
+            cfg.raw
+        );
+    } else {
+        println!("  Network Proxy:    NONE (system network)");
+    }
     println!(
         "  Hardware Profile: {} ({})",
         profile.name, profile.product_name
@@ -292,7 +303,7 @@ async fn handle_start(
     config: &VoltConfig,
     case_name: &str,
     profile_override: Option<String>,
-    gateway_override: Option<String>,
+    proxy_override: Option<String>,
 ) -> Result<()> {
     let case_dir = find_case_dir(config, case_name);
     let mut case = Case::open(&case_dir)?;
@@ -304,13 +315,17 @@ async fn handle_start(
         );
     }
 
-    // Allow overriding gateway on launch and update case metadata if provided
-    let gateway = if let Some(ref gw) = gateway_override {
-        case.metadata.gateway = gw.clone();
+    // Allow overriding proxy on launch and update case metadata if provided
+    let parsed_proxy = if let Some(ref p) = proxy_override {
+        let parsed = ProxyConfig::parse(p)?;
+        case.metadata.proxy = match parsed {
+            Some(ref cfg) => cfg.raw.clone(),
+            None => "none".to_string(),
+        };
         let _ = case.save_metadata();
-        gw.as_str()
+        parsed
     } else {
-        case.metadata.gateway.as_str()
+        ProxyConfig::parse(&case.metadata.proxy)?
     };
 
     // 1. Preflight safety assertion
@@ -378,7 +393,14 @@ async fn handle_start(
         "  Mode:         {}",
         case.metadata.operation_mode.to_uppercase()
     );
-    println!("  Gateway:      {}", gateway.to_uppercase());
+    if let Some(ref cfg) = parsed_proxy {
+        println!(
+            "  Network:      PROXY -> {} (isolated: no host interfaces)",
+            cfg.raw
+        );
+    } else {
+        println!("  Network:      SYSTEM (direct host network)");
+    }
     println!("  Identity:     {} ({})", profile.name, profile.hostname);
     println!("  Recording:    EVERYTHING (Terminal I/O + PCAP + Screenshots + Hash Chain)");
     println!(
@@ -387,28 +409,23 @@ async fn handle_start(
     );
     println!("  Exit:         Type 'exit' to close primary session\n");
 
-    // 7.5 Setup Tor daemon and SOCKS bridge if gateway is tor
-    let tor_manager = if gateway.to_lowercase() == "tor" {
-        let mut tm = volt::network::TorManager::new(&case.dir);
-        let port = match tm.ensure_tor_running() {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("⚠️  [VOLT] Tor initialization warning: {}", e);
-                0
-            }
-        };
-        if port > 0 {
-            if let Err(e) = tm.start_bridge() {
-                eprintln!("⚠️  [VOLT] Tor SOCKS bridge warning: {}", e);
-            }
+    // 7.5 Setup host-side Unix-to-TCP proxy bridge if proxy is configured
+    let proxy_manager = if let Some(cfg) = parsed_proxy {
+        let mut pm = ProxyManager::new(&case.dir, cfg);
+        if !pm.is_upstream_reachable() {
+            eprintln!(
+                "⚠️  [VOLT] Warning: Upstream proxy {} is not currently reachable on the host.",
+                pm.config.upstream_addr()
+            );
         }
-        Some(tm)
+        pm.start_bridge()?;
+        Some(pm)
     } else {
         None
     };
 
     // 8. Build bubblewrap command and launch inside PTY recorder
-    let launcher = SandboxLauncher::new(&case.dir, profile).with_gateway(gateway);
+    let launcher = SandboxLauncher::new(&case.dir, profile).with_proxy(&case.metadata.proxy);
     let bwrap_args = launcher.build_bwrap_args(&mounts, None);
 
     let mut full_command = vec!["bwrap".to_string()];
@@ -425,9 +442,9 @@ async fn handle_start(
         }
     };
 
-    // 9. Shutdown capture daemons and Tor bridge cleanly
-    if let Some(mut tm) = tor_manager {
-        tm.stop();
+    // 9. Shutdown capture daemons and proxy bridge cleanly
+    if let Some(mut pm) = proxy_manager {
+        pm.stop();
     }
     running_flag.store(false, Ordering::Relaxed);
     if let Some(mut child) = tcpdump_child {
@@ -494,7 +511,7 @@ fn handle_exec(
     // Load hardware profile & mounts for secondary terminal
     let profile = HardwareProfile::load_or_preset(&session_info.hardware_profile)?;
     let mounts = SandboxMounts::prepare(&case.dir, &profile)?;
-    let launcher = SandboxLauncher::new(&case.dir, profile).with_gateway(&case.metadata.gateway);
+    let launcher = SandboxLauncher::new(&case.dir, profile).with_proxy(&case.metadata.proxy);
     let bwrap_args = launcher.build_bwrap_args(&mounts, cmd);
 
     let mut full_command = vec!["bwrap".to_string()];

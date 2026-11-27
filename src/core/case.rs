@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use crate::utils::crypto::sha256_bytes;
 use crate::utils::timestamps::now_rfc3339;
 
-fn default_gateway() -> String {
-    "tor".to_string()
+fn default_proxy() -> String {
+    "none".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,8 +18,8 @@ pub struct CaseMetadata {
     pub warrant_ref: Option<String>,
     pub evidence_id: Option<String>,
     pub operation_mode: String,
-    #[serde(default = "default_gateway")]
-    pub gateway: String,
+    #[serde(default = "default_proxy")]
+    pub proxy: String,
     pub created_at: String,
     pub hardware_profile: String,
     pub status: CaseStatus,
@@ -50,7 +50,7 @@ impl Case {
         agency: Option<String>,
         warrant_ref: Option<String>,
         evidence_id: Option<String>,
-        gateway: Option<String>,
+        proxy: Option<String>,
     ) -> Result<Self> {
         let case_dir = base_dir.as_ref().join(case_name);
         if case_dir.exists() {
@@ -74,7 +74,10 @@ impl Case {
         );
         let genesis_hash = sha256_bytes(genesis_input.as_bytes());
 
-        let gw = gateway.unwrap_or_else(|| "tor".to_string());
+        let proxy_val = proxy
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(default_proxy);
         let metadata = CaseMetadata {
             case_name: case_name.to_string(),
             investigator: investigator.to_string(),
@@ -82,7 +85,7 @@ impl Case {
             warrant_ref,
             evidence_id,
             operation_mode: operation_mode.to_string(),
-            gateway: gw,
+            proxy: proxy_val,
             created_at,
             hardware_profile: hardware_profile.to_string(),
             status: CaseStatus::Active,

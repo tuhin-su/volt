@@ -254,3 +254,37 @@ fn test_cli_shared_environment() {
         .expect("Failed to run volt env --get");
     assert!(!status.success());
 }
+
+#[test]
+fn test_cli_proxy_metadata() {
+    let tmp = tempdir().unwrap();
+    let cases_dir = tmp.path().join("cases");
+    let config_file = tmp.path().join("volt.toml");
+
+    let config_content = format!(
+        "cases_dir = \"{}\"\ndefault_hardware_profile = \"laptop-dell\"\nscreenshot_interval_secs = 30\npcap_rotate_mb = 100\ndisk_warning_pct = 80\ndisk_emergency_seal_pct = 95\n",
+        cases_dir.display()
+    );
+    fs::write(&config_file, config_content).unwrap();
+
+    let volt_bin = get_volt_binary();
+    if !volt_bin.exists() {
+        return;
+    }
+
+    let status = Command::new(&volt_bin)
+        .arg("--config")
+        .arg(&config_file)
+        .arg("init")
+        .arg("--case")
+        .arg("TEST-PROXY-001")
+        .arg("--proxy")
+        .arg("socks5h://127.0.0.1:9050")
+        .status()
+        .expect("Failed to run volt init --proxy");
+    assert!(status.success());
+
+    let case_json = fs::read_to_string(cases_dir.join("TEST-PROXY-001/case.json")).unwrap();
+    assert!(case_json.contains("\"proxy\": \"socks5h://127.0.0.1:9050\""));
+    assert!(!case_json.contains("gateway"));
+}

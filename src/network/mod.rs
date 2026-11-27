@@ -1,5 +1,5 @@
 pub mod capture;
-pub mod tor;
+pub mod proxy;
 
 pub use capture::TcpdumpManager;
-pub use tor::TorManager;
+pub use proxy::{ProxyConfig, ProxyManager};

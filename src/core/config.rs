@@ -69,6 +69,9 @@ pub struct VoltConfig {
 
     #[serde(default = "default_disk_emergency_seal_pct")]
     pub disk_emergency_seal_pct: u8,
+
+    #[serde(default = "default_proxy")]
+    pub default_proxy: String,
 }
 
 fn default_hardware_profile() -> String {
@@ -91,6 +94,10 @@ fn default_disk_emergency_seal_pct() -> u8 {
     95
 }
 
+fn default_proxy() -> String {
+    "none".to_string()
+}
+
 impl Default for VoltConfig {
     fn default() -> Self {
         Self {
@@ -100,6 +107,7 @@ impl Default for VoltConfig {
             pcap_rotate_mb: default_pcap_rotate_mb(),
             disk_warning_pct: default_disk_warning_pct(),
             disk_emergency_seal_pct: default_disk_emergency_seal_pct(),
+            default_proxy: default_proxy(),
         }
     }
 }

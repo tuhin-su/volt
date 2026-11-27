@@ -55,12 +55,11 @@ pub enum Commands {
         mode: String,
 
         #[arg(
-            short = 'g',
+            short = 'x',
             long,
-            default_value = "tor",
-            help = "Gateway network mode: tor | isolate | none"
+            help = "Route all VOLT traffic through proxy (e.g. socks5h://127.0.0.1:9050, http://127.0.0.1:8080) or 'none' for system network"
         )]
-        gateway: String,
+        proxy: Option<String>,
 
         #[arg(long, help = "Law enforcement / Security Agency name")]
         agency: Option<String>,
@@ -83,8 +82,12 @@ pub enum Commands {
         #[arg(short, long, help = "Override hardware profile template")]
         profile: Option<String>,
 
-        #[arg(short = 'g', long, help = "Override gateway network mode: tor | isolate | none")]
-        gateway: Option<String>,
+        #[arg(
+            short = 'x',
+            long,
+            help = "Override proxy server URL (e.g. socks5h://127.0.0.1:9050, http://127.0.0.1:8080) or 'none' for system network"
+        )]
+        proxy: Option<String>,
     },
 
     #[command(

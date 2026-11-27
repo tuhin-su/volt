@@ -76,12 +76,32 @@ impl HashChain {
         })
     }
 
-    /// Append a new event to the chain with monotonic timestamp enforcement.
+    /// Append a new event to the chain with cross-process file locking and monotonic timestamp enforcement.
     pub fn append(&self, event_type: &str, payload_hash: &str) -> Result<ChainBlock> {
+        use std::os::unix::io::AsRawFd;
+
+        // Serialize threads in this process first, then acquire cross-process flock
         let mut last_guard = self
             .last_block
             .lock()
             .map_err(|_| anyhow::anyhow!("HashChain mutex poisoned"))?;
+
+        let lock_path = PathBuf::from(format!("{}.lock", self.file_path.display()));
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        unsafe {
+            libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX);
+        }
+
+        // Re-sync tail block from disk under lock so concurrent `volt join` / `volt screenshot`
+        // processes never fork or collide on block indices.
+        if let Ok(Some(disk_last)) = read_last_block(&self.file_path) {
+            *last_guard = Some(disk_last);
+        }
+
         let prev = last_guard
             .as_ref()
             .context("HashChain invariant violated: genesis block missing")?;
@@ -116,6 +136,9 @@ impl HashChain {
         file.sync_all()?;
 
         *last_guard = Some(new_block.clone());
+        unsafe {
+            libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+        }
         Ok(new_block)
     }
 
@@ -220,5 +243,26 @@ fn clamp_monotonic_timestamp(prev_rfc3339: &str, now_rfc3339: &str) -> String {
     ) {
         (Ok(prev), Ok(now)) if now < prev => prev_rfc3339.to_string(),
         _ => now_rfc3339.to_string(),
+    }
+}
+
+fn read_last_block(path: &Path) -> Result<Option<ChainBlock>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+    let mut last_line = None;
+    for line in reader.lines() {
+        let l = line?;
+        if !l.trim().is_empty() {
+            last_line = Some(l);
+        }
+    }
+    if let Some(l) = last_line {
+        let blk: ChainBlock = serde_json::from_str(&l)?;
+        Ok(Some(blk))
+    } else {
+        Ok(None)
     }
 }

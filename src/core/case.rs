@@ -3,11 +3,28 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::backend::kvm::KvmOptions;
+use crate::backend::podman::PodmanOptions;
+use crate::sandbox::cgroups::ResourceLimits;
 use crate::utils::crypto::sha256_bytes;
 use crate::utils::timestamps::now_rfc3339;
 
 fn default_proxy() -> String {
     "none".to_string()
+}
+
+fn default_backend() -> String {
+    "sandbox".to_string()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SandboxOptions {
+    #[serde(default)]
+    pub headless: bool,
+    #[serde(default)]
+    pub ephemeral: bool,
+    #[serde(default)]
+    pub limits: ResourceLimits,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,6 +37,20 @@ pub struct CaseMetadata {
     pub operation_mode: String,
     #[serde(default = "default_proxy")]
     pub proxy: String,
+    #[serde(default = "default_backend")]
+    pub backend: String,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub sandbox: Option<SandboxOptions>,
+    #[serde(default)]
+    pub podman: Option<PodmanOptions>,
+    #[serde(default)]
+    pub kvm: Option<KvmOptions>,
+    #[serde(default)]
+    pub encrypted: bool,
+    #[serde(default)]
+    pub gpg_recipient: Option<String>,
     pub created_at: String,
     pub hardware_profile: String,
     pub status: CaseStatus,
@@ -105,6 +136,13 @@ impl Case {
             evidence_id,
             operation_mode: operation_mode.to_string(),
             proxy: proxy_val,
+            backend: default_backend(),
+            image: None,
+            sandbox: None,
+            podman: None,
+            kvm: None,
+            encrypted: false,
+            gpg_recipient: None,
             created_at,
             hardware_profile: hardware_profile.to_string(),
             status: CaseStatus::Active,

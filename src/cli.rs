@@ -6,8 +6,8 @@ use std::path::PathBuf;
     name = "volt",
     author = "VOLT Security Team",
     version,
-    about = "Volatile Observation & Logging Terminal — Sandboxed forensic evidence collection and audit environment",
-    long_about = "VOLT provides an isolated, spoofed hardware environment for cyber operations with always-on recording of terminal commands, SSH, raw network packets, browser activity, and desktop screenshots into a tamper-evident hash-chained evidence vault."
+    about = "Volatile Observation & Logging Terminal — Sandboxed, Podman/CDI & KVM/QEMU security lab and forensic vault",
+    long_about = "VOLT provides isolated sandbox, Podman/CDI container, and KVM/QEMU virtual machine boxes for cyber operations with always-on recording of terminal I/O, network packets, screenshots, and file changes into a tamper-evident hash-chained vault."
 )]
 pub struct Cli {
     #[arg(short, long, global = true, help = "Enable verbose debug logging")]
@@ -22,7 +22,7 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    #[command(about = "Initialize a new evidence case directory with operational mode")]
+    #[command(about = "Initialize a new evidence case / security box")]
     Init {
         #[arg(short, long, help = "Unique case identifier (e.g. IR-2026-0042)")]
         case: Option<String>,
@@ -30,12 +30,7 @@ pub enum Commands {
         #[arg(help = "Case identifier (positional, e.g. 'volt init IR-2026-0042')")]
         case_pos: Option<String>,
 
-        #[arg(
-            short,
-            long,
-            default_value = "Investigator",
-            help = "Name/ID of operator"
-        )]
+        #[arg(short, long, default_value = "Investigator", help = "Name/ID of operator")]
         investigator: String,
 
         #[arg(
@@ -57,9 +52,95 @@ pub enum Commands {
         #[arg(
             short = 'x',
             long,
-            help = "Route all VOLT traffic through proxy (e.g. socks5h://127.0.0.1:9050, http://127.0.0.1:8080) or 'none' for system network"
+            help = "Route traffic through proxy (e.g. socks5h://127.0.0.1:9050, http://127.0.0.1:8080) or 'none'"
         )]
         proxy: Option<String>,
+
+        #[arg(
+            short = 'b',
+            long,
+            help = "Execution backend: sandbox | podman | kvm (alias: qemu)"
+        )]
+        backend: Option<String>,
+
+        #[arg(
+            long,
+            help = "Image spec: for podman (docker.io/alpine:latest, ./img.tar.xz, ./rootfs.xz) or kvm (./vm.qcow2, ./disk.qcow2.xz, ./live.iso)"
+        )]
+        image: Option<String>,
+
+        #[arg(long = "cdi", help = "Podman CDI device (e.g. nvidia.com/gpu=all), repeatable")]
+        cdi_devices: Vec<String>,
+
+        #[arg(long = "cdi-dir", help = "Custom CDI spec directory, repeatable")]
+        cdi_dirs: Vec<String>,
+
+        #[arg(long, help = "Disable GUI/X11/Wayland/D-Bus/GPU socket forwarding (recommended for untrusted analysis)")]
+        headless: bool,
+
+        #[arg(long, help = "Use volatile RAM-backed root/tmpfs so changes are discarded on exit")]
+        ephemeral: bool,
+
+        #[arg(long, help = "Max memory limit (e.g. 2G, 512M)")]
+        max_ram: Option<String>,
+
+        #[arg(long, help = "Max CPU limit (e.g. 2 or 200%)")]
+        max_cpu: Option<String>,
+
+        #[arg(long, help = "Max PIDs inside container/sandbox (anti-fork-bomb)")]
+        max_pids: Option<u32>,
+
+        #[arg(long, help = "Auto-terminate session after N seconds")]
+        timeout: Option<u64>,
+
+        // KVM/QEMU specific options
+        #[arg(long, help = "KVM vCPU count (default: 2)")]
+        vcpus: Option<u32>,
+
+        #[arg(long, help = "KVM RAM size (e.g. 2048M, 4G)")]
+        ram: Option<String>,
+
+        #[arg(long, help = "Resize per-case KVM QCOW2 overlay (e.g. 20G)")]
+        disk_size: Option<String>,
+
+        #[arg(long, help = "KVM display backend: none | vnc | gtk | spice (default: none/serial)")]
+        vm_display: Option<String>,
+
+        #[arg(
+            long = "vm-net",
+            help = "KVM NIC spec (repeatable): none | user | proxy | switch[:name] | br:<bridge> | tap:<iface>"
+        )]
+        vm_net: Vec<String>,
+
+        #[arg(long, help = "KVM direct kernel image path (-kernel)")]
+        kernel: Option<String>,
+
+        #[arg(long, help = "KVM initrd path (-initrd)")]
+        initrd: Option<String>,
+
+        #[arg(long, help = "KVM kernel command line (-append)")]
+        append: Option<String>,
+
+        #[arg(long, help = "KVM ephemeral -snapshot mode (discard all disk writes on exit)")]
+        snapshot: bool,
+
+        #[arg(long, help = "KVM force KVM acceleration")]
+        kvm: bool,
+
+        #[arg(long, help = "KVM disable KVM and force TCG software emulation")]
+        no_kvm: bool,
+
+        #[arg(long, help = "KVM architecture: x86_64 | aarch64")]
+        arch: Option<String>,
+
+        #[arg(long, help = "KVM generate cloud-init seed ISO (sets spoofed hostname & SSH key)")]
+        cloud_init: bool,
+
+        #[arg(long, help = "KVM forward localhost:<PORT> to guest SSH port 22 (for volt join)")]
+        ssh_port: Option<u16>,
+
+        #[arg(long, help = "Mark case for at-rest GPG encryption on seal/export")]
+        encrypt: bool,
 
         #[arg(long, help = "Law enforcement / Security Agency name")]
         agency: Option<String>,
@@ -71,7 +152,7 @@ pub enum Commands {
         evidence_id: Option<String>,
     },
 
-    #[command(about = "Start an isolated VOLT session with always-on capture")]
+    #[command(about = "Start an isolated VOLT session (sandbox, podman, or kvm) with always-on capture")]
     Start {
         #[arg(short, long, help = "Case identifier to launch into")]
         case: Option<String>,
@@ -85,13 +166,43 @@ pub enum Commands {
         #[arg(
             short = 'x',
             long,
-            help = "Override proxy server URL (e.g. socks5h://127.0.0.1:9050, http://127.0.0.1:8080) or 'none' for system network"
+            help = "Override proxy server URL (e.g. socks5h://127.0.0.1:9050, http://127.0.0.1:8080) or 'none'"
         )]
         proxy: Option<String>,
+
+        #[arg(short = 'b', long, help = "Override backend: sandbox | podman | kvm")]
+        backend: Option<String>,
+
+        #[arg(long, help = "Override image/archive/disk path")]
+        image: Option<String>,
+
+        #[arg(long = "cdi", help = "Additional Podman CDI device(s)")]
+        cdi_devices: Vec<String>,
+
+        #[arg(long, help = "Enable headless mode (strip X11/Wayland/D-Bus/GPU mounts)")]
+        headless: bool,
+
+        #[arg(long, help = "Enable ephemeral RAM-backed execution")]
+        ephemeral: bool,
+
+        #[arg(long, help = "Override timeout watchdog in seconds")]
+        timeout: Option<u64>,
+
+        #[arg(
+            long = "vm-net",
+            help = "Override KVM NIC spec (repeatable): none | user | proxy | switch[:name] | br:<bridge> | tap:<iface>"
+        )]
+        vm_net: Vec<String>,
+
+        #[arg(long, help = "Override KVM display: none | vnc | gtk | spice")]
+        vm_display: Option<String>,
+
+        #[arg(long, help = "Override KVM ephemeral -snapshot mode")]
+        snapshot: bool,
     },
 
     #[command(
-        about = "Open a full interactive shell terminal into an active VOLT session (alias: exec, attach)",
+        about = "Attach an extra terminal into an active VOLT session (alias: exec, attach)",
         alias = "exec",
         alias = "attach"
     )]
@@ -118,6 +229,33 @@ pub enum Commands {
         case_pos: Option<String>,
     },
 
+    #[command(about = "Manage VM-only virtual L2 switches and isolated Linux bridges")]
+    Switch {
+        #[command(subcommand)]
+        action: SwitchAction,
+    },
+
+    #[command(about = "Manage KVM QCOW2 copy-on-write VM snapshots (create | restore | list)")]
+    Snapshot {
+        #[arg(help = "Action: create | restore | list")]
+        action: String,
+
+        #[arg(short, long, help = "Case identifier")]
+        case: Option<String>,
+
+        #[arg(help = "Snapshot tag name (required for create/restore)")]
+        tag: Option<String>,
+    },
+
+    #[command(about = "Run static + IOC triage on a case (hashes, entropy, ELF/PE, URLs/IPs)")]
+    Triage {
+        #[arg(short, long, help = "Case identifier")]
+        case: Option<String>,
+
+        #[arg(help = "Case identifier (positional)")]
+        case_pos: Option<String>,
+    },
+
     #[command(about = "Seal the evidence vault and compute cryptographic hash chain")]
     Seal {
         #[arg(short, long, help = "Case identifier")]
@@ -126,11 +264,26 @@ pub enum Commands {
         #[arg(help = "Case identifier (positional, e.g. 'volt seal IR-2026-0042')")]
         case_pos: Option<String>,
 
-        #[arg(long, help = "Sign the evidence manifest with GPG")]
+        #[arg(long, help = "Encrypt vault artifacts at rest with GPG")]
         sign: bool,
 
-        #[arg(long, help = "GPG key ID or email to sign with")]
+        #[arg(long, help = "Encrypt case vault at rest (uses --gpg-key or VOLT_PASSPHRASE)")]
+        encrypt: bool,
+
+        #[arg(long, help = "GPG key ID or email to encrypt/sign with")]
         gpg_key: Option<String>,
+    },
+
+    #[command(about = "Securely shred and wipe a case directory from disk")]
+    Shred {
+        #[arg(short, long, help = "Case identifier")]
+        case: Option<String>,
+
+        #[arg(help = "Case identifier (positional)")]
+        case_pos: Option<String>,
+
+        #[arg(long, help = "Confirm destructive overwrite & deletion")]
+        yes: bool,
     },
 
     #[command(about = "Verify the integrity of a sealed case or exported bundle")]
@@ -209,19 +362,13 @@ pub enum Commands {
         #[arg(help = "Case identifier (positional, e.g. 'volt env IR-2026-0042')")]
         case_pos: Option<String>,
 
-        #[arg(
-            long,
-            help = "Set a shared variable across all shells (e.g. --set KEY=VALUE)"
-        )]
+        #[arg(long, help = "Set a shared variable across all shells (e.g. --set KEY=VALUE)")]
         set: Option<String>,
 
         #[arg(long, help = "Get the value of a shared variable (e.g. --get KEY)")]
         get: Option<String>,
 
-        #[arg(
-            long,
-            help = "Unset a shared variable across all shells (e.g. --unset KEY)"
-        )]
+        #[arg(long, help = "Unset a shared variable across all shells (e.g. --unset KEY)")]
         unset: Option<String>,
 
         #[arg(long, help = "Clear all shared environment variables")]
@@ -232,5 +379,32 @@ pub enum Commands {
 
         #[arg(long, help = "Output variables in shell export format")]
         export: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SwitchAction {
+    #[command(about = "Run a foreground VM-only L2 virtual switch (or create a Linux bridge with --bridge)")]
+    Start {
+        #[arg(help = "Switch name (e.g. lab0)")]
+        name: String,
+
+        #[arg(long, help = "Optional PCAP output file capturing all switch L2 frames")]
+        pcap: Option<PathBuf>,
+    },
+
+    #[command(about = "Create an isolated host Linux bridge (requires sudo; no physical NIC enslaved)")]
+    Create {
+        #[arg(help = "Linux bridge interface name (e.g. br0 or volt-lab0)")]
+        bridge_name: String,
+    },
+
+    #[command(about = "List active VOLT virtual switches and host Linux bridges")]
+    List,
+
+    #[command(about = "Remove a stopped switch socket")]
+    Stop {
+        #[arg(help = "Switch name")]
+        name: String,
     },
 }

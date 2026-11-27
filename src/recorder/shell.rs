@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::evidence::EvidenceVault;
+use crate::sandbox::cgroups::ResourceLimits;
 use crate::utils::crypto::sha256_bytes;
 use crate::utils::timestamps::now_rfc3339;
 
@@ -50,6 +51,21 @@ impl PtyRecorder {
     where
         F: FnOnce(u32),
     {
+        self.run_session_controlled(command_args, vault, None, on_spawn)
+    }
+
+    /// Spawn a command inside a PTY with optional POSIX rlimits, session timeout watchdog,
+    /// and post-fork child PID hook.
+    pub fn run_session_controlled<F>(
+        &self,
+        command_args: &[String],
+        vault: Arc<EvidenceVault>,
+        limits: Option<&ResourceLimits>,
+        on_spawn: F,
+    ) -> Result<i32>
+    where
+        F: FnOnce(u32),
+    {
         if command_args.is_empty() {
             bail!("No command provided to PTY recorder");
         }
@@ -60,6 +76,10 @@ impl PtyRecorder {
             .iter()
             .map(|s| CString::new(s.as_str()).context("Command arg contains interior NUL byte"))
             .collect::<Result<Vec<_>>>()?;
+
+        let ram_bytes = limits.and_then(|l| l.parsed_ram_bytes());
+        let max_pids = limits.and_then(|l| l.max_pids.map(|p| p as u64));
+        let timeout_secs = limits.and_then(|l| l.timeout_secs);
 
         // Query caller's terminal window size so child PTY has matching columns/rows
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
@@ -96,6 +116,7 @@ impl PtyRecorder {
                 unsafe {
                     libc::setsid();
                     libc::ioctl(slave_fd.as_raw_fd(), libc::TIOCSCTTY as _, 0);
+                    ResourceLimits::apply_child_rlimits_raw(ram_bytes, max_pids, true);
                 }
 
                 if dup2(slave_fd.as_raw_fd(), 0).is_err()
@@ -116,6 +137,35 @@ impl PtyRecorder {
                 on_spawn(child.as_raw() as u32);
 
                 let running = Arc::new(AtomicBool::new(true));
+
+                // Optional session detonation timeout watchdog
+                if let Some(secs) = timeout_secs {
+                    if secs > 0 {
+                        let r_tm = running.clone();
+                        let pid_raw = child.as_raw();
+                        let v_tm = vault.clone();
+                        std::thread::spawn(move || {
+                            let mut elapsed = 0u64;
+                            while elapsed < secs && r_tm.load(Ordering::Relaxed) {
+                                std::thread::sleep(std::time::Duration::from_secs(1));
+                                elapsed += 1;
+                            }
+                            if r_tm.load(Ordering::Relaxed) {
+                                let _ = v_tm.record_event("SESSION_TIMEOUT", &format!("{}s", secs));
+                                unsafe {
+                                    libc::kill(pid_raw, libc::SIGTERM);
+                                }
+                                std::thread::sleep(std::time::Duration::from_secs(2));
+                                if r_tm.load(Ordering::Relaxed) {
+                                    unsafe {
+                                        libc::kill(pid_raw, libc::SIGKILL);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+
                 let log_file = OpenOptions::new()
                     .create(true)
                     .append(true)

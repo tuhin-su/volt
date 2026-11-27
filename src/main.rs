@@ -1,17 +1,22 @@
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::Parser;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use volt::cli::{Cli, Commands};
-use volt::core::case::{Case, CaseStatus};
+use volt::backend::kvm::{manage_vm_snapshot, KvmLauncher, KvmOptions, VmNetSpec};
+use volt::backend::podman::{ensure_podman_image, list_available_cdi_specs, PodmanLauncher, PodmanOptions};
+use volt::backend::BackendKind;
+use volt::cli::{Cli, Commands, SwitchAction};
+use volt::core::case::{Case, CaseStatus, SandboxOptions};
 use volt::core::config::VoltConfig;
 use volt::core::session::SessionInfo;
-use volt::evidence::{EvidenceManifest, EvidenceVault, HashChain, ReportGenerator};
+use volt::evidence::{crypto_ext, EvidenceManifest, EvidenceVault, HashChain, ReportGenerator, TriageReport};
 use volt::hwgen::HardwareProfile;
-use volt::network::{ProxyConfig, ProxyManager, TcpdumpManager};
+use volt::network::switch::{create_isolated_linux_bridge, default_switch_dir, interface_exists, switch_socket_path};
+use volt::network::{ProxyConfig, ProxyManager, TcpdumpManager, VirtualSwitch};
 use volt::recorder::PtyRecorder;
+use volt::sandbox::cgroups::ResourceLimits;
 use volt::sandbox::{seccomp, FilesystemDiff, Preflight, SandboxLauncher, SandboxMounts};
 use volt::screenshot::{IntervalScreenshotWorker, ScreenshotEngine};
 use volt::utils::logging::init_logging;
@@ -49,11 +54,115 @@ async fn main() -> Result<()> {
             profile,
             mode,
             proxy,
+            backend,
+            image,
+            cdi_devices,
+            cdi_dirs,
+            headless,
+            ephemeral,
+            max_ram,
+            max_cpu,
+            max_pids,
+            timeout,
+            vcpus,
+            ram,
+            disk_size,
+            vm_display,
+            vm_net,
+            kernel,
+            initrd,
+            append,
+            snapshot,
+            kvm,
+            no_kvm,
+            arch,
+            cloud_init,
+            ssh_port,
+            encrypt,
             agency,
             warrant,
             evidence_id,
         } => {
             let case_name = resolve_case(case, case_pos)?;
+            let backend_kind = BackendKind::parse(
+                backend.as_deref().unwrap_or(&config.default_backend),
+            )?;
+
+            // Validate VM network specs up front
+            for spec in &vm_net {
+                VmNetSpec::parse(spec)?;
+            }
+
+            let limits = ResourceLimits {
+                max_ram: max_ram.clone(),
+                max_cpu: max_cpu.clone(),
+                max_pids,
+                timeout_secs: timeout,
+            };
+
+            let sandbox_opts = if backend_kind == BackendKind::Sandbox {
+                Some(SandboxOptions {
+                    headless,
+                    ephemeral,
+                    limits: limits.clone(),
+                })
+            } else {
+                None
+            };
+
+            let podman_opts = if backend_kind == BackendKind::Podman {
+                if image.is_none() {
+                    bail!("--backend podman requires --image <registry/tag | file.tar.xz | rootfs.xz>");
+                }
+                Some(PodmanOptions {
+                    cdi_devices,
+                    cdi_dirs,
+                    headless,
+                    ephemeral,
+                    memory: max_ram,
+                    cpus: max_cpu,
+                    pids_limit: max_pids,
+                    timeout_secs: timeout,
+                })
+            } else {
+                None
+            };
+
+            let kvm_opts = if backend_kind == BackendKind::Kvm {
+                if image.is_none() && kernel.is_none() {
+                    bail!("--backend kvm requires --image <qcow2/img/iso/qcow2.xz> (or --kernel)");
+                }
+                let accel = if kvm {
+                    Some("kvm".to_string())
+                } else if no_kvm {
+                    Some("tcg".to_string())
+                } else {
+                    None
+                };
+                let mut opts = KvmOptions {
+                    vcpus: vcpus.unwrap_or(2),
+                    ram: ram.unwrap_or_else(|| "2048M".to_string()),
+                    disk_size,
+                    display: vm_display.unwrap_or_else(|| "none".to_string()),
+                    kernel,
+                    initrd,
+                    append,
+                    snapshot: snapshot || ephemeral,
+                    net_specs: vm_net,
+                    cloud_init,
+                    ssh_port,
+                    accel,
+                    arch: arch.unwrap_or_else(|| "x86_64".to_string()),
+                    timeout_secs: timeout,
+                };
+                if opts.net_specs.is_empty() && proxy.as_deref() == Some("none") {
+                    opts.net_specs = vec!["user".to_string()];
+                }
+                Some(opts)
+            } else {
+                None
+            };
+
             handle_init(
                 &config,
                 &case_name,
@@ -61,6 +170,12 @@ async fn main() -> Result<()> {
                 &profile,
                 &mode,
                 proxy,
+                backend_kind,
+                image,
+                sandbox_opts,
+                podman_opts,
+                kvm_opts,
+                encrypt,
                 agency,
                 warrant,
                 evidence_id,
@@ -71,9 +186,33 @@ async fn main() -> Result<()> {
             case_pos,
             profile,
             proxy,
+            backend,
+            image,
+            cdi_devices,
+            headless,
+            ephemeral,
+            timeout,
+            vm_net,
+            vm_display,
+            snapshot,
         } => {
             let case_name = resolve_case(case, case_pos)?;
-            handle_start(&config, &case_name, profile, proxy).await?;
+            handle_start(
+                &config,
+                &case_name,
+                profile,
+                proxy,
+                backend,
+                image,
+                cdi_devices,
+                headless,
+                ephemeral,
+                timeout,
+                vm_net,
+                vm_display,
+                snapshot,
+            )
+            .await?;
         }
         Commands::Join {
             case,
@@ -88,14 +227,34 @@ async fn main() -> Result<()> {
             let case_name = resolve_case(case, case_pos)?;
             handle_stop(&config, &case_name)?;
         }
+        Commands::Switch { action } => {
+            handle_switch(action).await?;
+        }
+        Commands::Snapshot { action, case, tag } => {
+            let case_name = resolve_case(case, None)?;
+            handle_snapshot(&config, &case_name, &action, tag.as_deref())?;
+        }
+        Commands::Triage { case, case_pos } => {
+            let case_name = resolve_case(case, case_pos)?;
+            handle_triage(&config, &case_name)?;
+        }
         Commands::Seal {
             case,
             case_pos,
             sign,
+            encrypt,
             gpg_key,
         } => {
             let case_name = resolve_case(case, case_pos)?;
-            handle_seal(&config, &case_name, sign, gpg_key)?;
+            handle_seal(&config, &case_name, sign || encrypt, gpg_key)?;
+        }
+        Commands::Shred {
+            case,
+            case_pos,
+            yes,
+        } => {
+            let case_name = resolve_case(case, case_pos)?;
+            handle_shred(&config, &case_name, yes)?;
         }
         Commands::Verify { target, case } => {
             let target_str = target.or(case).ok_or_else(|| {
@@ -178,36 +337,23 @@ fn find_case_dir(config: &VoltConfig, case_name: &str) -> PathBuf {
         return in_config;
     }
 
-    // Check invoking user's home directory if running via sudo
     if let Ok(sudo_user) = std::env::var("SUDO_USER") {
         if let Some(user_home) = volt::core::config::resolve_user_home(&sudo_user) {
-            let in_sudo_cases = user_home.join(".cases").join(case_name);
-            if in_sudo_cases.join("case.json").exists() {
-                return in_sudo_cases;
-            }
-            let in_sudo_local = user_home.join("cases").join(case_name);
-            if in_sudo_local.join("case.json").exists() {
-                return in_sudo_local;
-            }
-            let in_sudo_docs = user_home.join("Documents/cases").join(case_name);
-            if in_sudo_docs.join("case.json").exists() {
-                return in_sudo_docs;
+            for sub in &[".cases", "cases", "Documents/cases"] {
+                let p = user_home.join(sub).join(case_name);
+                if p.join("case.json").exists() {
+                    return p;
+                }
             }
         }
     }
 
     if let Ok(home) = std::env::var("HOME") {
-        let in_home = PathBuf::from(&home).join(".cases").join(case_name);
-        if in_home.join("case.json").exists() {
-            return in_home;
-        }
-        let in_home_cases = PathBuf::from(&home).join("cases").join(case_name);
-        if in_home_cases.join("case.json").exists() {
-            return in_home_cases;
-        }
-        let in_docs = PathBuf::from(&home).join("Documents/cases").join(case_name);
-        if in_docs.join("case.json").exists() {
-            return in_docs;
+        for sub in &[".cases", "cases", "Documents/cases"] {
+            let p = PathBuf::from(&home).join(sub).join(case_name);
+            if p.join("case.json").exists() {
+                return p;
+            }
         }
     }
 
@@ -219,6 +365,7 @@ fn find_case_dir(config: &VoltConfig, case_name: &str) -> PathBuf {
     in_config
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_init(
     config: &VoltConfig,
     case_name: &str,
@@ -226,6 +373,12 @@ fn handle_init(
     profile_name: &str,
     mode: &str,
     proxy: Option<String>,
+    backend_kind: BackendKind,
+    image: Option<String>,
+    sandbox_opts: Option<SandboxOptions>,
+    podman_opts: Option<PodmanOptions>,
+    kvm_opts: Option<KvmOptions>,
+    encrypt: bool,
     agency: Option<String>,
     warrant: Option<String>,
     evidence_id: Option<String>,
@@ -246,7 +399,7 @@ fn handle_init(
         fallback
     };
 
-    let case = Case::init(
+    let mut case = Case::init(
         &base_dir,
         case_name,
         investigator,
@@ -258,33 +411,37 @@ fn handle_init(
         Some(proxy_stored),
     )?;
 
-    // Save hardware profile into case directory
+    case.metadata.backend = backend_kind.as_str().to_string();
+    case.metadata.image = image.clone();
+    case.metadata.sandbox = sandbox_opts;
+    case.metadata.podman = podman_opts;
+    case.metadata.kvm = kvm_opts;
+    case.metadata.encrypted = encrypt;
+    case.save_metadata()?;
+
     let profile_path = case.dir.join("hardware_profile.json");
     profile.save_to(&profile_path)?;
 
-    // Initialize Genesis block in evidence vault
     let vault = EvidenceVault::open(&case)?;
     let tip = vault.chain.current_tip();
 
     println!("⚡ VOLT Case Initialized Successfully!");
     println!("  Case ID:          {}", case.metadata.case_name);
-    println!("  Investigator:     {}", case.metadata.investigator);
-    println!(
-        "  Operation Mode:   {}",
-        case.metadata.operation_mode.to_uppercase()
-    );
-    if let Some(ref cfg) = parsed_proxy {
-        println!(
-            "  Network Proxy:    {} (isolated: no host interfaces visible)",
-            cfg.raw
-        );
-    } else {
-        println!("  Network Proxy:    NONE (system network)");
+    println!("  Backend:          {}", case.metadata.backend.to_uppercase());
+    if let Some(ref img) = case.metadata.image {
+        println!("  Image/Disk:       {}", img);
     }
-    println!(
-        "  Hardware Profile: {} ({})",
-        profile.name, profile.product_name
-    );
+    println!("  Investigator:     {}", case.metadata.investigator);
+    println!("  Operation Mode:   {}", case.metadata.operation_mode.to_uppercase());
+    if let Some(ref cfg) = parsed_proxy {
+        println!("  Network Proxy:    {} (isolated)", cfg.raw);
+    } else {
+        println!("  Network Proxy:    NONE (direct/default)");
+    }
+    if encrypt {
+        println!("  At-Rest Crypto:   ENABLED (GPG encryption on seal)");
+    }
+    println!("  Hardware Profile: {} ({})", profile.name, profile.product_name);
     if let Some(ref agency) = case.metadata.agency {
         println!("  Agency/Dept:      {}", agency);
     }
@@ -299,62 +456,79 @@ fn handle_init(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_start(
     config: &VoltConfig,
     case_name: &str,
     profile_override: Option<String>,
     proxy_override: Option<String>,
+    backend_override: Option<String>,
+    image_override: Option<String>,
+    cdi_override: Vec<String>,
+    headless_flag: bool,
+    ephemeral_flag: bool,
+    timeout_override: Option<u64>,
+    vm_net_override: Vec<String>,
+    vm_display_override: Option<String>,
+    snapshot_override: bool,
 ) -> Result<()> {
     let case_dir = find_case_dir(config, case_name);
     let mut case = Case::open(&case_dir)?;
 
     if case.metadata.status == CaseStatus::Sealed {
-        anyhow::bail!(
-            "Case '{}' is SEALED. You cannot reopen a sealed evidence case.",
-            case_name
-        );
+        bail!("Case '{}' is SEALED. You cannot reopen a sealed evidence case.", case_name);
     }
 
-    // Allow overriding proxy on launch and update case metadata if provided
+    // Apply runtime metadata overrides if provided
+    let mut dirty = false;
+    if let Some(ref b) = backend_override {
+        case.metadata.backend = BackendKind::parse(b)?.as_str().to_string();
+        dirty = true;
+    }
+    if let Some(img) = image_override {
+        case.metadata.image = Some(img);
+        dirty = true;
+    }
     let parsed_proxy = if let Some(ref p) = proxy_override {
         let parsed = ProxyConfig::parse(p)?;
         case.metadata.proxy = match parsed {
             Some(ref cfg) => cfg.raw.clone(),
             None => "none".to_string(),
         };
-        let _ = case.save_metadata();
+        dirty = true;
         parsed
     } else {
         ProxyConfig::parse(&case.metadata.proxy)?
     };
+    if dirty {
+        let _ = case.save_metadata();
+    }
+
+    let backend_kind = BackendKind::parse(&case.metadata.backend)?;
 
     // 1. Preflight safety assertion
     Preflight::check_safety(&case.dir)?;
 
-    // 2. Load hardware profile
+    // 2. Load hardware profile & prepare identity spoof tree + shims
     let profile_name = profile_override
         .as_deref()
         .unwrap_or(&case.metadata.hardware_profile);
     let profile = HardwareProfile::load_or_preset(profile_name)?;
-
-    // 3. Prepare sandbox identity spoof tree and shims
     let mounts = SandboxMounts::prepare(&case.dir, &profile)?;
 
-    // 4. Open evidence vault and hash chain
+    // 3. Open evidence vault and record SESSION_START
     let vault = Arc::new(EvidenceVault::open(&case)?);
     let session_start_hash = vault.record_event("SESSION_START", &case.metadata.genesis_hash)?;
     tracing::info!("Session registered in hash chain: {}", session_start_hash);
 
-    // 5. Start always-on background packet capture.
-    //    In system-network mode, capture immediately on host interfaces.
-    //    In isolated proxy mode, defer tcpdump until bwrap spawns so we can attach
-    //    directly into its unshared network namespace via nsenter.
-    let has_proxy_isolation = parsed_proxy.is_some();
+    let running_flag = Arc::new(AtomicBool::new(true));
     let shared_tcpdump_child: Arc<std::sync::Mutex<Option<std::process::Child>>> =
         Arc::new(std::sync::Mutex::new(None));
     let mut initial_tcpdump_pid = None;
+    let has_proxy_isolation = parsed_proxy.is_some();
 
-    if !has_proxy_isolation {
+    // Host tcpdump in sandbox system-network mode (KVM uses native filter-dump; proxy mode uses netns nsenter)
+    if backend_kind == BackendKind::Sandbox && !has_proxy_isolation {
         let tcpdump_mgr = TcpdumpManager::new(case.pcaps_dir(), config.pcap_rotate_mb);
         if let Ok(child) = tcpdump_mgr.spawn() {
             initial_tcpdump_pid = Some(child.id());
@@ -364,8 +538,6 @@ async fn handle_start(
         }
     }
 
-    let running_flag = Arc::new(AtomicBool::new(true));
-
     // Spawn PCAP monitor task
     let pcap_vault = vault.clone();
     let pcap_running = running_flag.clone();
@@ -374,21 +546,23 @@ async fn handle_start(
         TcpdumpManager::monitor_and_hash(pcaps_dir, pcap_vault, pcap_running).await;
     });
 
-    // 6. Start always-on screenshot interval worker
+    // 4. Screenshot worker (host display or KVM QMP screendump)
     let screenshot_engine = ScreenshotEngine::new(case.screenshots_dir());
     let _ = screenshot_engine.capture("session_start", Some("entry"));
-
-    let ss_worker = IntervalScreenshotWorker::new(
+    let mut ss_worker = IntervalScreenshotWorker::new(
         ScreenshotEngine::new(case.screenshots_dir()),
         vault.clone(),
         config.screenshot_interval_secs,
         running_flag.clone(),
     );
+    if backend_kind == BackendKind::Kvm {
+        ss_worker = ss_worker.with_qmp_case_dir(case.dir.clone());
+    }
     tokio::spawn(async move {
         ss_worker.run().await;
     });
 
-    // 7. Save active session info with PID for multi-terminal attachments
+    // 5. Save active session info
     let session_id = uuid::Uuid::new_v4().to_string();
     let current_pid = std::process::id();
     let mut session_info = SessionInfo::new(
@@ -402,31 +576,9 @@ async fn handle_start(
     let session_file_path = SessionInfo::session_file(&case.dir);
     session_info.save(&session_file_path)?;
 
-    println!("⚡ VOLT Sandbox Session Active");
-    println!("  Case:         {}", case_name);
-    println!(
-        "  Mode:         {}",
-        case.metadata.operation_mode.to_uppercase()
-    );
-    if let Some(ref cfg) = parsed_proxy {
-        println!(
-            "  Network:      PROXY -> {} (isolated: no host interfaces)",
-            cfg.raw
-        );
-    } else {
-        println!("  Network:      SYSTEM (direct host network)");
-    }
-    println!("  Identity:     {} ({})", profile.name, profile.hostname);
-    println!("  Recording:    EVERYTHING (Terminal I/O + PCAP + Screenshots + File Diff + Hash Chain)");
-    println!(
-        "  Multi-Term:   Open other terminals and run: volt exec --case {}",
-        case_name
-    );
-    println!("  Exit:         Type 'exit' to close primary session\n");
-
-    // 7.5 Setup host-side Unix-to-TCP proxy bridge if proxy is configured
-    let proxy_manager = if let Some(cfg) = parsed_proxy {
-        let mut pm = ProxyManager::new(&case.dir, cfg);
+    // 6. Proxy bridge if configured
+    let proxy_manager = if let Some(ref cfg) = parsed_proxy {
+        let mut pm = ProxyManager::new(&case.dir, cfg.clone());
         if !pm.is_upstream_reachable() {
             let warn_msg = format!(
                 "Upstream proxy {} is not currently reachable on the host",
@@ -441,71 +593,241 @@ async fn handle_start(
         None
     };
 
-    // 7.75 Snapshot overlay/upper before session for file_changes.jsonl diff
+    // 7. Snapshot filesystem before session for file_changes.jsonl
     let file_diff = FilesystemDiff::snapshot_before(&case.dir)?;
-
-    // 8. Build bubblewrap command with seccomp BPF filter and launch inside PTY recorder
-    use std::os::fd::AsRawFd;
-    let seccomp_fd = seccomp::create_seccomp_fd().ok().flatten();
-    let launcher = SandboxLauncher::new(&case.dir, profile).with_proxy(&case.metadata.proxy);
-    let bwrap_args = launcher.build_bwrap_args_with_seccomp(
-        &mounts,
-        None,
-        seccomp_fd.as_ref().map(|f| f.as_raw_fd()),
-    );
-
-    let mut full_command = vec!["bwrap".to_string()];
-    full_command.extend(bwrap_args);
-
     let pty_recorder = PtyRecorder::new(case.evidence_dir().join("terminal_stream_primary.jsonl"));
-    let pcaps_for_hook = case.pcaps_dir();
-    let rotate_mb = config.pcap_rotate_mb;
-    let hook_tcpdump_child = shared_tcpdump_child.clone();
-    let session_file_for_hook = session_file_path.clone();
-    let mut session_info_for_hook = session_info.clone();
 
-    let exit_code = match pty_recorder.run_session_with_hook(&full_command, vault.clone(), move |child_pid| {
-        if has_proxy_isolation {
-            std::thread::spawn(move || {
-                // Wait briefly for bwrap to create its isolated network namespace
-                let host_ns = std::fs::read_link("/proc/self/ns/net").ok();
-                let child_ns_path = format!("/proc/{}/ns/net", child_pid);
-                for _ in 0..20 {
-                    if let (Some(ref h), Ok(c)) = (&host_ns, std::fs::read_link(&child_ns_path)) {
-                        if &c != h {
-                            break;
-                        }
+    let mut active_switches: Vec<VirtualSwitch> = Vec::new();
+    let mut seccomp_fd_guard = None;
+
+    println!("⚡ VOLT Session Active");
+    println!("  Case:         {}", case_name);
+    println!("  Backend:      {}", backend_kind.as_str().to_uppercase());
+    println!("  Mode:         {}", case.metadata.operation_mode.to_uppercase());
+    if let Some(ref cfg) = parsed_proxy {
+        println!("  Network:      PROXY -> {} (isolated)", cfg.raw);
+    } else {
+        println!("  Network:      DEFAULT (system/VM-configured)");
+    }
+    println!("  Identity:     {} ({})", profile.name, profile.hostname);
+    println!("  Recording:    Terminal I/O + PCAP + Screenshots + File Diff + Hash Chain");
+    println!("  Multi-Term:   volt join --case {}", case_name);
+    println!("  Exit:         Type 'exit' or power off to close session\n");
+
+    let exit_code = match backend_kind {
+        BackendKind::Sandbox => {
+            use std::os::fd::AsRawFd;
+            let sb_opts = case.metadata.sandbox.clone().unwrap_or_default();
+            let headless = headless_flag || sb_opts.headless;
+            let ephemeral = ephemeral_flag || sb_opts.ephemeral;
+            let mut limits = sb_opts.limits;
+            if let Some(t) = timeout_override {
+                limits.timeout_secs = Some(t);
+            }
+
+            let seccomp_fd = seccomp::create_seccomp_fd().ok().flatten();
+            let launcher = SandboxLauncher::new(&case.dir, profile)
+                .with_proxy(&case.metadata.proxy)
+                .with_headless(headless)
+                .with_ephemeral(ephemeral);
+            let bwrap_args = launcher.build_bwrap_args_with_seccomp(
+                &mounts,
+                None,
+                seccomp_fd.as_ref().map(|f| f.as_raw_fd()),
+            );
+            seccomp_fd_guard = seccomp_fd;
+
+            let mut raw_cmd = vec!["bwrap".to_string()];
+            raw_cmd.extend(bwrap_args);
+            let full_command = limits.wrap_with_systemd_scope(raw_cmd);
+
+            let pcaps_for_hook = case.pcaps_dir();
+            let rotate_mb = config.pcap_rotate_mb;
+            let hook_tcpdump_child = shared_tcpdump_child.clone();
+            let session_file_for_hook = session_file_path.clone();
+            let mut session_info_for_hook = session_info.clone();
+
+            match pty_recorder.run_session_controlled(
+                &full_command,
+                vault.clone(),
+                Some(&limits),
+                move |child_pid| {
+                    if has_proxy_isolation {
+                        std::thread::spawn(move || {
+                            let host_ns = std::fs::read_link("/proc/self/ns/net").ok();
+                            let child_ns_path = format!("/proc/{}/ns/net", child_pid);
+                            for _ in 0..20 {
+                                if let (Some(ref h), Ok(c)) = (&host_ns, std::fs::read_link(&child_ns_path)) {
+                                    if &c != h {
+                                        break;
+                                    }
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                            }
+                            let mgr = TcpdumpManager::new(&pcaps_for_hook, rotate_mb).with_sandbox_pid(child_pid);
+                            if let Ok(td_child) = mgr.spawn() {
+                                session_info_for_hook.container_pid = Some(child_pid);
+                                session_info_for_hook.tcpdump_pid = Some(td_child.id());
+                                let _ = session_info_for_hook.save(&session_file_for_hook);
+                                if let Ok(mut g) = hook_tcpdump_child.lock() {
+                                    *g = Some(td_child);
+                                }
+                            }
+                        });
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                },
+            ) {
+                Ok(code) => code,
+                Err(e) => {
+                    tracing::warn!("bwrap container launch error: {}", e);
+                    println!("\n[VOLT] Falling back to direct instrumented shell...");
+                    pty_recorder.run_session(&["/bin/bash".to_string()], vault.clone())?
                 }
-                let mgr = TcpdumpManager::new(&pcaps_for_hook, rotate_mb).with_sandbox_pid(child_pid);
-                if let Ok(td_child) = mgr.spawn() {
-                    session_info_for_hook.container_pid = Some(child_pid);
-                    session_info_for_hook.tcpdump_pid = Some(td_child.id());
-                    let _ = session_info_for_hook.save(&session_file_for_hook);
-                    if let Ok(mut g) = hook_tcpdump_child.lock() {
-                        *g = Some(td_child);
-                    }
-                }
-            });
+            }
         }
-    }) {
-        Ok(code) => code,
-        Err(e) => {
-            tracing::warn!("bwrap container launch error: {}", e);
-            println!("\n[VOLT] Falling back to direct instrumented shell...");
-            let fallback_cmd = vec!["/bin/bash".to_string()];
-            pty_recorder.run_session(&fallback_cmd, vault.clone())?
+
+        BackendKind::Podman => {
+            let img_spec = case
+                .metadata
+                .image
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("Podman backend requires --image"))?;
+            let resolved_image = ensure_podman_image(case_name, img_spec)?;
+
+            let mut pm_opts = case.metadata.podman.clone().unwrap_or_default();
+            if headless_flag {
+                pm_opts.headless = true;
+            }
+            if ephemeral_flag {
+                pm_opts.ephemeral = true;
+            }
+            for dev in cdi_override {
+                if !pm_opts.cdi_devices.contains(&dev) {
+                    pm_opts.cdi_devices.push(dev);
+                }
+            }
+            if !pm_opts.cdi_devices.is_empty() {
+                let avail = list_available_cdi_specs(&pm_opts.cdi_dirs);
+                tracing::info!("Discovered {} CDI spec file(s)", avail.len());
+            }
+
+            let limits = ResourceLimits {
+                max_ram: pm_opts.memory.clone(),
+                max_cpu: pm_opts.cpus.clone(),
+                max_pids: pm_opts.pids_limit,
+                timeout_secs: timeout_override.or(pm_opts.timeout_secs),
+            };
+
+            let launcher = PodmanLauncher::new(
+                case_name,
+                &case.dir,
+                profile,
+                resolved_image,
+                pm_opts.clone(),
+            )
+            .with_proxy(&case.metadata.proxy);
+            let run_args = launcher.build_run_args(&mounts, None);
+
+            let cname_for_hook = case_name.to_string();
+            let pcaps_for_hook = case.pcaps_dir();
+            let rotate_mb = config.pcap_rotate_mb;
+            let hook_tcpdump_child = shared_tcpdump_child.clone();
+            let is_ephemeral = pm_opts.ephemeral;
+
+            let code = pty_recorder.run_session_controlled(
+                &run_args,
+                vault.clone(),
+                Some(&limits),
+                move |_| {
+                    std::thread::spawn(move || {
+                        for _ in 0..30 {
+                            if let Some(pid) = PodmanLauncher::container_pid(&cname_for_hook) {
+                                let mgr = TcpdumpManager::new(&pcaps_for_hook, rotate_mb)
+                                    .with_sandbox_pid(pid);
+                                if let Ok(td_child) = mgr.spawn() {
+                                    if let Ok(mut g) = hook_tcpdump_child.lock() {
+                                        *g = Some(td_child);
+                                    }
+                                }
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                    });
+                },
+            )?;
+
+            if !is_ephemeral {
+                let _ = PodmanLauncher::record_container_diff(
+                    case_name,
+                    &case.evidence_dir().join("file_changes.jsonl"),
+                );
+                PodmanLauncher::stop_container(case_name);
+            }
+            code
+        }
+
+        BackendKind::Kvm => {
+            let mut kvm_opts = case.metadata.kvm.clone().unwrap_or_default();
+            if !vm_net_override.is_empty() {
+                kvm_opts.net_specs = vm_net_override;
+            }
+            if let Some(disp) = vm_display_override {
+                kvm_opts.display = disp;
+            }
+            if snapshot_override || ephemeral_flag {
+                kvm_opts.snapshot = true;
+            }
+
+            let kvm_timeout = timeout_override.or(kvm_opts.timeout_secs);
+            let launcher = KvmLauncher::new(
+                case_name,
+                &case.dir,
+                profile,
+                case.metadata.image.as_ref().map(PathBuf::from),
+                kvm_opts,
+            )
+            .with_proxy(&case.metadata.proxy);
+
+            // Auto-start any requested VM-only L2 switches (`--vm-net switch:<name>`)
+            for spec in launcher.resolved_net_specs()? {
+                if let VmNetSpec::Switch(sw_name) = spec {
+                    let sock = switch_socket_path(&sw_name)?;
+                    if !VirtualSwitch::is_active(&sock) {
+                        let mut sw = VirtualSwitch::new(&sw_name)?;
+                        let pcap = Some(case.pcaps_dir().join(format!("switch_{}.pcap", sw_name)));
+                        sw.start(pcap)?;
+                        active_switches.push(sw);
+                    }
+                }
+            }
+
+            let (disk_path, cdrom_iso, seed_iso) = launcher.prepare_disk_and_cloud_init()?;
+            let qemu_args = launcher.build_qemu_args(
+                disk_path.as_deref(),
+                cdrom_iso.as_deref(),
+                seed_iso.as_deref(),
+            )?;
+
+            let limits = ResourceLimits {
+                timeout_secs: kvm_timeout,
+                ..Default::default()
+            };
+
+            pty_recorder.run_session_controlled(&qemu_args, vault.clone(), Some(&limits), |_| {})?
         }
     };
-    drop(seccomp_fd);
+    drop(seccomp_fd_guard);
 
-    // 9. Record filesystem changes (file_changes.jsonl) into evidence vault
+    // 8. Record overlay/upper file_changes.jsonl
     if let Err(e) = file_diff.diff_and_record(&case.evidence_dir(), vault.clone()) {
         tracing::warn!("Failed to record file_changes.jsonl: {}", e);
     }
 
-    // 10. Shutdown capture daemons and proxy bridge cleanly
+    // 9. Shutdown switches, proxy bridge, and capture daemons cleanly
+    for mut sw in active_switches {
+        sw.stop();
+    }
     if let Some(mut pm) = proxy_manager {
         pm.stop();
     }
@@ -517,18 +839,13 @@ async fn handle_start(
         }
     }
 
-    // Capture exit screenshot
     let _ = screenshot_engine.capture("session_exit", Some("exit"));
-
-    // Record session end event
-    let exit_hash = format!("exit_code:{}", exit_code);
-    let _ = vault.record_event("SESSION_END", &exit_hash);
-
-    // Remove active session file
-    let _ = std::fs::remove_file(SessionInfo::session_file(&case.dir));
+    let _ = vault.record_event("SESSION_END", &format!("exit_code:{}", exit_code));
+    let _ = std::fs::remove_file(session_file_path);
 
     println!("\n⚡ VOLT Session ended with code {}", exit_code);
     println!("  Evidence recorded in: {}", case.evidence_dir().display());
+    println!("  Run IOC triage:       volt triage --case {}", case_name);
     println!("  Generate report:      volt report --case {}", case_name);
     println!("  Seal evidence with:   volt seal --case {}", case_name);
 
@@ -546,7 +863,7 @@ fn handle_exec(
     let session_file = SessionInfo::session_file(&case_dir);
 
     if !session_file.exists() {
-        anyhow::bail!(
+        bail!(
             "Case '{}' does not have an active session running. Start it first with: volt start --case {}",
             case_name,
             case_name
@@ -556,13 +873,14 @@ fn handle_exec(
     let session_info = SessionInfo::load(&session_file)?;
     if !session_info.is_pid_alive() {
         let _ = std::fs::remove_file(&session_file);
-        anyhow::bail!(
+        bail!(
             "Stale session file found (master PID {} is no longer running). Start a fresh session with: volt start --case {}",
             session_info.pid,
             case_name
         );
     }
-    let term_tag = label.unwrap_or_else(|| "subterminal");
+
+    let term_tag = label.unwrap_or("subterminal");
     let term_id = format!("{}_{}", term_tag, uuid::Uuid::new_v4().simple());
 
     let vault = Arc::new(EvidenceVault::open(&case)?);
@@ -574,45 +892,80 @@ fn handle_exec(
 
     println!("⚡ VOLT Terminal Attached");
     println!("  Case:         {}", case_name);
+    println!("  Backend:      {}", case.metadata.backend);
     println!("  Terminal ID:  {}", term_id);
     println!("  Master PID:   {}", session_info.pid);
-    println!(
-        "  Recording to: evidence/terminal_stream_{}.jsonl\n",
-        term_id
-    );
-
-    // Load hardware profile & mounts for secondary terminal (with seccomp BPF enforcement)
-    use std::os::fd::AsRawFd;
-    let seccomp_fd = seccomp::create_seccomp_fd().ok().flatten();
-    let profile = HardwareProfile::load_or_preset(&session_info.hardware_profile)?;
-    let mounts = SandboxMounts::prepare(&case.dir, &profile)?;
-    let launcher = SandboxLauncher::new(&case.dir, profile).with_proxy(&case.metadata.proxy);
-    let bwrap_args = launcher.build_bwrap_args_with_seccomp(
-        &mounts,
-        cmd,
-        seccomp_fd.as_ref().map(|f| f.as_raw_fd()),
-    );
-
-    let mut full_command = vec!["bwrap".to_string()];
-    full_command.extend(bwrap_args);
+    println!("  Recording to: evidence/terminal_stream_{}.jsonl\n", term_id);
 
     let term_log = case
         .evidence_dir()
         .join(format!("terminal_stream_{}.jsonl", term_id));
     let pty_recorder = PtyRecorder::new(&term_log);
 
-    let exit_code = match pty_recorder.run_session(&full_command, vault.clone()) {
-        Ok(code) => code,
-        Err(_) => {
-            let fallback_cmd = if let Some(c) = cmd {
-                vec!["/bin/sh".to_string(), "-c".to_string(), c.to_string()]
-            } else {
-                vec!["/bin/bash".to_string()]
+    let exit_code = match BackendKind::parse(&case.metadata.backend)? {
+        BackendKind::Sandbox => {
+            use std::os::fd::AsRawFd;
+            let sb_opts = case.metadata.sandbox.clone().unwrap_or_default();
+            let seccomp_fd = seccomp::create_seccomp_fd().ok().flatten();
+            let profile = HardwareProfile::load_or_preset(&session_info.hardware_profile)?;
+            let mounts = SandboxMounts::prepare(&case.dir, &profile)?;
+            let launcher = SandboxLauncher::new(&case.dir, profile)
+                .with_proxy(&case.metadata.proxy)
+                .with_headless(sb_opts.headless)
+                .with_ephemeral(sb_opts.ephemeral);
+            let bwrap_args = launcher.build_bwrap_args_with_seccomp(
+                &mounts,
+                cmd,
+                seccomp_fd.as_ref().map(|f| f.as_raw_fd()),
+            );
+            let mut full_command = vec!["bwrap".to_string()];
+            full_command.extend(bwrap_args);
+
+            let rc = match pty_recorder.run_session(&full_command, vault.clone()) {
+                Ok(c) => c,
+                Err(_) => {
+                    let fallback = if let Some(c) = cmd {
+                        vec!["/bin/sh".to_string(), "-c".to_string(), c.to_string()]
+                    } else {
+                        vec!["/bin/bash".to_string()]
+                    };
+                    pty_recorder.run_session(&fallback, vault.clone())?
+                }
             };
-            pty_recorder.run_session(&fallback_cmd, vault.clone())?
+            drop(seccomp_fd);
+            rc
+        }
+        BackendKind::Podman => {
+            let args = PodmanLauncher::build_join_args(&case.metadata.case_name, cmd);
+            pty_recorder.run_session(&args, vault.clone())?
+        }
+        BackendKind::Kvm => {
+            let ssh_port = case
+                .metadata
+                .kvm
+                .as_ref()
+                .and_then(|k| k.ssh_port)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "KVM multi-terminal join requires '--ssh-port <PORT>' on init (e.g. '--ssh-port 2222 --cloud-init')."
+                    )
+                })?;
+            let mut ssh_cmd = vec![
+                "ssh".to_string(),
+                "-o".to_string(),
+                "StrictHostKeyChecking=no".to_string(),
+                "-o".to_string(),
+                "UserKnownHostsFile=/dev/null".to_string(),
+                "-p".to_string(),
+                ssh_port.to_string(),
+                "root@127.0.0.1".to_string(),
+            ];
+            if let Some(c) = cmd {
+                ssh_cmd.push(c.to_string());
+            }
+            pty_recorder.run_session(&ssh_cmd, vault.clone())?
         }
     };
-    drop(seccomp_fd);
 
     let detach_hash = vault.record_event(
         "TERMINAL_DETACH",
@@ -620,15 +973,22 @@ fn handle_exec(
     )?;
     tracing::info!("Terminal {} detached: {}", term_id, detach_hash);
 
-    println!(
-        "\n⚡ Sub-terminal [{}] closed (exit code: {})",
-        term_id, exit_code
-    );
+    println!("\n⚡ Sub-terminal [{}] closed (exit code: {})", term_id, exit_code);
     Ok(())
 }
 
 fn handle_stop(config: &VoltConfig, case_name: &str) -> Result<()> {
     let case_dir = find_case_dir(config, case_name);
+    if let Ok(case) = Case::open(&case_dir) {
+        match case.metadata.backend.as_str() {
+            "podman" => PodmanLauncher::stop_container(case_name),
+            "kvm" => {
+                let _ = KvmLauncher::qmp_powerdown(&case_dir);
+            }
+            _ => {}
+        }
+    }
+
     let session_file = SessionInfo::session_file(&case_dir);
     if !session_file.exists() {
         println!("No active session found for case '{}'", case_name);
@@ -653,20 +1013,125 @@ fn handle_stop(config: &VoltConfig, case_name: &str) -> Result<()> {
     Ok(())
 }
 
+async fn handle_switch(action: SwitchAction) -> Result<()> {
+    match action {
+        SwitchAction::Start { name, pcap } => {
+            let mut sw = VirtualSwitch::new(&name)?;
+            let sock = sw.start(pcap)?;
+            println!("⚡ VOLT L2 VM-Only Virtual Switch Running");
+            println!("  Name:   {}", name);
+            println!("  Socket: {}", sock.display());
+            println!("  Usage:  volt start --case <VM> --backend kvm --vm-net switch:{}", name);
+            println!("  Press Ctrl-C to stop.");
+            tokio::signal::ctrl_c().await?;
+            sw.stop();
+        }
+        SwitchAction::Create { bridge_name } => {
+            create_isolated_linux_bridge(&bridge_name)?;
+            println!("⚡ Isolated Host Linux Bridge Created: {}", bridge_name);
+            println!("  Note: Ensure 'allow {}' is present in /etc/qemu/bridge.conf for rootless QEMU.", bridge_name);
+            println!("  Attach VMs with: volt start --case <VM> --backend kvm --vm-net br:{}", bridge_name);
+        }
+        SwitchAction::List => {
+            let sw_dir = default_switch_dir();
+            println!("⚡ VOLT Virtual L2 Switches ({}):", sw_dir.display());
+            let mut found = false;
+            if let Ok(entries) = std::fs::read_dir(&sw_dir) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.extension().and_then(|s| s.to_str()) == Some("sock") {
+                        let active = VirtualSwitch::is_active(&p);
+                        let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or("?");
+                        println!(
+                            "  • switch:{:<16} | Status: {} | {}",
+                            name,
+                            if active { "ACTIVE" } else { "STALE" },
+                            p.display()
+                        );
+                        found = true;
+                    }
+                }
+            }
+            if !found {
+                println!("  (No virtual switches found)");
+            }
+            for br in &["br0", "volt-br0", "volt-lab0", "virbr0"] {
+                if interface_exists(br) {
+                    println!("  • Host bridge present: br:{}", br);
+                }
+            }
+        }
+        SwitchAction::Stop { name } => {
+            let sock = switch_socket_path(&name)?;
+            if sock.exists() {
+                std::fs::remove_file(&sock)?;
+                println!("Removed switch socket {}", sock.display());
+            } else {
+                println!("Switch '{}' not found", name);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_snapshot(config: &VoltConfig, case_name: &str, action: &str, tag: Option<&str>) -> Result<()> {
+    let case_dir = find_case_dir(config, case_name);
+    let _case = Case::open(&case_dir)?;
+    let out = manage_vm_snapshot(&case_dir, action, tag)?;
+    println!("⚡ VM Snapshot ({}) for case '{}':", action, case_name);
+    if !out.trim().is_empty() {
+        println!("{}", out);
+    } else {
+        println!("  Done.");
+    }
+    Ok(())
+}
+
+fn handle_triage(config: &VoltConfig, case_name: &str) -> Result<()> {
+    let case_dir = find_case_dir(config, case_name);
+    let case = Case::open(&case_dir)?;
+    let report = TriageReport::analyze_case(&case)?;
+    let out_path = report.save(&case)?;
+
+    if let Ok(vault) = EvidenceVault::open(&case) {
+        let _ = vault.record_file(&out_path, "TRIAGE_REPORT");
+    }
+
+    println!("🔬 VOLT Artifact & IOC Triage Complete");
+    println!("  Case:                {}", case_name);
+    println!("  Dropped/Analyzed:    {} files", report.artifacts.len());
+    println!("  High-Entropy Alerts: {}", report.high_entropy_alerts);
+    println!("  Extracted IPs:       {}", report.extracted_ips.len());
+    println!("  Extracted URLs:      {}", report.extracted_urls.len());
+    println!("  Output JSON:         {}", out_path.display());
+
+    for a in &report.artifacts {
+        if a.packed_or_encrypted_suspect {
+            println!("  ⚠️  HIGH ENTROPY ({:.2}): {} [{}]", a.shannon_entropy, a.path, a.file_type);
+        }
+    }
+    Ok(())
+}
+
 fn handle_seal(
     config: &VoltConfig,
     case_name: &str,
-    _sign: bool,
-    _gpg_key: Option<String>,
+    encrypt: bool,
+    gpg_key: Option<String>,
 ) -> Result<()> {
     let case_dir = find_case_dir(config, case_name);
     let mut case = Case::open(&case_dir)?;
 
     let vault = EvidenceVault::open(&case)?;
     let manifest = vault.seal(&mut case)?;
-
-    // Automatically generate audit report upon sealing
     let report_path = ReportGenerator::save_report(&case, &manifest)?;
+
+    if encrypt || case.metadata.encrypted {
+        let pass = std::env::var("VOLT_PASSPHRASE").ok();
+        let rec = gpg_key.as_deref().or(case.metadata.gpg_recipient.as_deref());
+        let count = crypto_ext::encrypt_case_at_rest(&case.dir, rec, pass.as_deref())?;
+        println!("🔐 Encrypted {} vault artifact(s) at rest with GPG.", count);
+    }
 
     println!("🔒 Evidence Vault SEALED Successfully!");
     println!("  Case ID:         {}", manifest.case_name);
@@ -675,12 +1140,26 @@ fn handle_seal(
     println!("  Total Artifacts: {}", manifest.total_artifacts);
     println!("  Total Size:      {} bytes", manifest.total_bytes);
     println!("  Root Tip Hash:   {}", manifest.chain_tip_hash);
-    println!(
-        "  Manifest File:   {}/evidence_manifest.json",
-        case.dir.display()
-    );
+    println!("  Manifest File:   {}/evidence_manifest.json", case.dir.display());
     println!("  Audit Report:    {}", report_path.display());
 
+    Ok(())
+}
+
+fn handle_shred(config: &VoltConfig, case_name: &str, confirmed: bool) -> Result<()> {
+    let case_dir = find_case_dir(config, case_name);
+    if !case_dir.exists() {
+        bail!("Case directory not found: {}", case_dir.display());
+    }
+    if !confirmed {
+        bail!(
+            "Refusing to destructively wipe '{}' without '--yes'. Re-run with: volt shred --case {} --yes",
+            case_dir.display(),
+            case_name
+        );
+    }
+    let count = crypto_ext::shred_directory(&case_dir)?;
+    println!("🔥 Shredded & wiped {} files from case '{}' ({}).", count, case_name, case_dir.display());
     Ok(())
 }
 
@@ -698,7 +1177,6 @@ fn handle_report(
         let content = std::fs::read_to_string(&manifest_file)?;
         serde_json::from_str(&content)?
     } else {
-        // Build draft manifest if case is still active or unsealed
         let vault = EvidenceVault::open(&case)?;
         let tip = vault.chain.current_tip();
         EvidenceManifest::build(
@@ -753,10 +1231,9 @@ fn handle_verify(config: &VoltConfig, target: &Path) -> Result<()> {
 
     println!("🔍 Verifying VOLT Evidence Integrity for {:?}", case_dir);
 
-    // 1. Verify Hash Chain
     let chain_file = case_dir.join("evidence/chain.jsonl");
     if !chain_file.exists() {
-        anyhow::bail!("Missing chain.jsonl in {:?}", chain_file);
+        bail!("Missing chain.jsonl in {:?}", chain_file);
     }
     let total_blocks = HashChain::verify_file(&chain_file)?;
     println!(
@@ -764,7 +1241,6 @@ fn handle_verify(config: &VoltConfig, target: &Path) -> Result<()> {
         total_blocks
     );
 
-    // 2. Verify Manifest Artifacts
     let manifest_file = case_dir.join("evidence_manifest.json");
     if manifest_file.exists() {
         let content = std::fs::read_to_string(&manifest_file)?;
@@ -773,11 +1249,11 @@ fn handle_verify(config: &VoltConfig, target: &Path) -> Result<()> {
         for (rel, entry) in &manifest.artifacts {
             let full_path = case_dir.join(rel);
             if !full_path.exists() {
-                anyhow::bail!("Missing evidence artifact: {:?}", full_path);
+                bail!("Missing evidence artifact: {:?}", full_path);
             }
             let current_hash = volt::utils::crypto::sha256_file(&full_path)?;
             if current_hash != entry.sha256 {
-                anyhow::bail!(
+                bail!(
                     "Artifact TAMPERED: {:?} (expected {} vs found {})",
                     rel,
                     entry.sha256,
@@ -801,17 +1277,11 @@ fn handle_status(config: &VoltConfig, case_filter: Option<String>) -> Result<()>
 
     let mut scanned_dirs = vec![config.cases_dir.clone()];
     if let Ok(home) = std::env::var("HOME") {
-        let home_cases = PathBuf::from(&home).join(".cases");
-        if home_cases.exists() && !scanned_dirs.contains(&home_cases) {
-            scanned_dirs.push(home_cases);
-        }
-        let legacy_cases = PathBuf::from(&home).join("cases");
-        if legacy_cases.exists() && !scanned_dirs.contains(&legacy_cases) {
-            scanned_dirs.push(legacy_cases);
-        }
-        let doc_cases = PathBuf::from(&home).join("Documents/cases");
-        if doc_cases.exists() && !scanned_dirs.contains(&doc_cases) {
-            scanned_dirs.push(doc_cases);
+        for sub in &[".cases", "cases", "Documents/cases"] {
+            let p = PathBuf::from(&home).join(sub);
+            if p.exists() && !scanned_dirs.contains(&p) {
+                scanned_dirs.push(p);
+            }
         }
     }
     let cwd_cases = PathBuf::from("./cases");
@@ -876,6 +1346,19 @@ fn handle_status(config: &VoltConfig, case_filter: Option<String>) -> Result<()>
 fn handle_screenshot(config: &VoltConfig, case_name: &str, label: Option<&str>) -> Result<()> {
     let case_dir = find_case_dir(config, case_name);
     let case = Case::open(&case_dir)?;
+
+    if case.metadata.backend == "kvm" && case_dir.join("vm/qmp.sock").exists() {
+        let ppm_path = KvmLauncher::qmp_screendump(&case_dir, label)?;
+        let sha = volt::utils::crypto::sha256_file(&ppm_path)?;
+        let vault = EvidenceVault::open(&case)?;
+        let tip = vault.record_event("SCREENSHOT_QMP", &sha)?;
+        println!("📸 Guest VM Screenshot Captured via QMP & Hashed");
+        println!("  File: {}", ppm_path.display());
+        println!("  SHA:  {}", sha);
+        println!("  Tip:  {}", tip);
+        return Ok(());
+    }
+
     let engine = ScreenshotEngine::new(case.screenshots_dir());
     let record = engine.capture("manual", label)?;
 
@@ -900,10 +1383,7 @@ fn handle_export(
     let case = Case::open(&case_dir)?;
 
     if case.metadata.status != CaseStatus::Sealed {
-        anyhow::bail!(
-            "Case must be sealed before exporting. Run 'volt seal --case {}' first.",
-            case_name
-        );
+        bail!("Case must be sealed before exporting. Run 'volt seal --case {}' first.", case_name);
     }
 
     let out_file = output.unwrap_or_else(|| {
@@ -925,7 +1405,7 @@ fn handle_export(
         .status()?;
 
     if !status.success() {
-        anyhow::bail!("Failed to create archive bundle");
+        bail!("Failed to create archive bundle");
     }
 
     let bundle_hash = volt::utils::crypto::sha256_file(&out_file)?;
@@ -936,6 +1416,7 @@ fn handle_export(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_env(
     config: &VoltConfig,
     case_name: &str,
@@ -954,7 +1435,6 @@ fn handle_env(
         std::fs::create_dir_all(parent)?;
     }
 
-    // Load existing environment variables
     let mut vars: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     if env_file.exists() {
         let content = std::fs::read_to_string(&env_file)?;
@@ -982,25 +1462,17 @@ fn handle_env(
         if let Ok(vault) = EvidenceVault::open(&case) {
             let _ = vault.record_event("ENV_CLEAR", "cleared_all");
         }
-        println!(
-            "⚡ Cleared all shared environment variables for case '{}'",
-            case_name
-        );
+        println!("⚡ Cleared all shared environment variables for case '{}'", case_name);
         return Ok(());
     }
 
     if let Some(pair) = set_opt {
         let (key, val) = pair.split_once('=').ok_or_else(|| {
-            anyhow::anyhow!(
-                "Invalid format for --set. Expected KEY=VALUE (e.g. --set TARGET=192.168.1.1)"
-            )
+            anyhow::anyhow!("Invalid format for --set. Expected KEY=VALUE")
         })?;
         let key = key.trim();
         if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            anyhow::bail!(
-                "Invalid variable name '{}': must be alphanumeric and underscores",
-                key
-            );
+            bail!("Invalid variable name '{}': must be alphanumeric and underscores", key);
         }
         vars.insert(key.to_string(), val.to_string());
         save_env_file(&env_file, &vars)?;
@@ -1010,10 +1482,6 @@ fn handle_env(
             let _ = vault.record_event("ENV_SET", &format!("{}={}", key, val));
         }
         println!("✓ Set shared environment variable: {} = {}", key, val);
-        println!(
-            "  (Broadcast to all active and future terminals in case '{}')",
-            case_name
-        );
         return Ok(());
     }
 
@@ -1026,10 +1494,7 @@ fn handle_env(
             if let Ok(vault) = EvidenceVault::open(&case) {
                 let _ = vault.record_event("ENV_UNSET", key);
             }
-            println!(
-                "✓ Unset shared environment variable '{}' from case '{}'",
-                key, case_name
-            );
+            println!("✓ Unset shared environment variable '{}' from case '{}'", key, case_name);
         } else {
             println!("Variable '{}' was not set in case '{}'", key, case_name);
         }
@@ -1042,7 +1507,7 @@ fn handle_env(
             println!("{}", val);
             return Ok(());
         } else {
-            anyhow::bail!("Variable '{}' not found in case '{}'", key, case_name);
+            bail!("Variable '{}' not found in case '{}'", key, case_name);
         }
     }
 
@@ -1058,25 +1523,16 @@ fn handle_env(
         return Ok(());
     }
 
-    // Default: list all variables
     println!("⚡ VOLT Shared Environment for Case '{}':", case_name);
     println!("  File: {}", env_file.display());
     if vars.is_empty() {
         println!("  (No shared variables set yet)");
-        println!("  Tip: In any sandbox terminal, run: export KEY=VALUE");
-        println!(
-            "       Or from host: volt env --case {} --set KEY=VALUE\n",
-            case_name
-        );
     } else {
         println!();
         for (k, v) in &vars {
             println!("  \x1b[1;36m{:<20}\x1b[0m = {}", k, v);
         }
-        println!(
-            "\n✓ {} variable(s) synchronized across all terminals.",
-            vars.len()
-        );
+        println!("\n✓ {} variable(s) synchronized across all terminals.", vars.len());
     }
 
     Ok(())

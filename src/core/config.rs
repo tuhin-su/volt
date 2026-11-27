@@ -72,6 +72,9 @@ pub struct VoltConfig {
 
     #[serde(default = "default_proxy")]
     pub default_proxy: String,
+
+    #[serde(default = "default_backend")]
+    pub default_backend: String,
 }
 
 fn default_hardware_profile() -> String {
@@ -98,6 +101,10 @@ fn default_proxy() -> String {
     "none".to_string()
 }
 
+fn default_backend() -> String {
+    "sandbox".to_string()
+}
+
 impl Default for VoltConfig {
     fn default() -> Self {
         Self {
@@ -108,6 +115,7 @@ impl Default for VoltConfig {
             disk_warning_pct: default_disk_warning_pct(),
             disk_emergency_seal_pct: default_disk_emergency_seal_pct(),
             default_proxy: default_proxy(),
+            default_backend: default_backend(),
         }
     }
 }

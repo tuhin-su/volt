@@ -45,6 +45,9 @@ impl EvidenceManifest {
             for entry in walk_dir(&dir)? {
                 let metadata = entry.metadata()?;
                 if metadata.is_file() {
+                    if entry.extension().and_then(|e| e.to_str()) == Some("lock") {
+                        continue;
+                    }
                     let rel = entry.strip_prefix(case_dir)?.to_string_lossy().to_string();
                     let size = metadata.len();
                     let hash = sha256_file(&entry)?;

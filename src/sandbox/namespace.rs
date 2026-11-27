@@ -8,6 +8,8 @@ pub struct SandboxLauncher {
     pub case_dir: std::path::PathBuf,
     pub profile: HardwareProfile,
     pub proxy: String,
+    pub headless: bool,
+    pub ephemeral: bool,
 }
 
 impl SandboxLauncher {
@@ -16,11 +18,23 @@ impl SandboxLauncher {
             case_dir: case_dir.to_path_buf(),
             profile,
             proxy: "none".to_string(),
+            headless: false,
+            ephemeral: false,
         }
     }
 
     pub fn with_proxy(mut self, proxy: &str) -> Self {
         self.proxy = proxy.to_string();
+        self
+    }
+
+    pub fn with_headless(mut self, headless: bool) -> Self {
+        self.headless = headless;
+        self
+    }
+
+    pub fn with_ephemeral(mut self, ephemeral: bool) -> Self {
+        self.ephemeral = ephemeral;
         self
     }
 
@@ -141,17 +155,19 @@ impl SandboxLauncher {
         args.push("--tmpfs".to_string());
         args.push("/dev/shm".to_string());
 
-        // GPU Direct Rendering for accelerated graphics across Mesa / Intel / AMD / NVIDIA
-        args.push("--dev-bind-try".to_string());
-        args.push("/dev/dri".to_string());
-        args.push("/dev/dri".to_string());
+        // GPU Direct Rendering for accelerated graphics across Mesa / Intel / AMD / NVIDIA (omitted in headless mode)
+        if !self.headless {
+            args.push("--dev-bind-try".to_string());
+            args.push("/dev/dri".to_string());
+            args.push("/dev/dri".to_string());
+        }
 
         // 5. System configuration mounts in /etc and /var
         args.push("--dir".to_string());
         args.push("/etc".to_string());
 
         // Universal system configuration directories across all Linux distros
-        let host_etc_mounts = [
+        let mut host_etc_mounts = vec![
             "/etc/fonts",
             "/etc/ssl",
             "/etc/ca-certificates",
@@ -161,11 +177,6 @@ impl SandboxLauncher {
             "/etc/timezone",
             "/etc/mime.types",
             "/etc/xdg",
-            "/etc/gtk-2.0",
-            "/etc/gtk-3.0",
-            "/etc/gtk-4.0",
-            "/etc/glvnd",
-            "/etc/vulkan",
             "/etc/alternatives",
             "/etc/nsswitch.conf",
             "/etc/protocols",
@@ -173,10 +184,19 @@ impl SandboxLauncher {
             "/etc/ld.so.cache",
             "/etc/ld.so.conf",
             "/etc/ld.so.conf.d",
-            "/etc/X11",
             "/etc/inputrc",
             "/etc/environment",
         ];
+        if !self.headless {
+            host_etc_mounts.extend_from_slice(&[
+                "/etc/gtk-2.0",
+                "/etc/gtk-3.0",
+                "/etc/gtk-4.0",
+                "/etc/glvnd",
+                "/etc/vulkan",
+                "/etc/X11",
+            ]);
+        }
         for path in &host_etc_mounts {
             args.push("--ro-bind-try".to_string());
             args.push(path.to_string());
@@ -188,14 +208,16 @@ impl SandboxLauncher {
         args.push("/var/cache/fontconfig".to_string());
         args.push("/var/cache/fontconfig".to_string());
 
-        // D-Bus and systemd resolution sockets
-        args.push("--ro-bind-try".to_string());
-        args.push("/run/dbus".to_string());
-        args.push("/run/dbus".to_string());
+        if !self.headless {
+            // D-Bus and systemd resolution sockets (disabled in headless security mode)
+            args.push("--ro-bind-try".to_string());
+            args.push("/run/dbus".to_string());
+            args.push("/run/dbus".to_string());
 
-        args.push("--ro-bind-try".to_string());
-        args.push("/run/systemd/resolve".to_string());
-        args.push("/run/systemd/resolve".to_string());
+            args.push("--ro-bind-try".to_string());
+            args.push("/run/systemd/resolve".to_string());
+            args.push("/run/systemd/resolve".to_string());
+        }
 
         // 6. Identity spoofing layers (mounted over /etc, /proc, and /sys)
         let spoof = &mounts.spoof_dir;
@@ -272,28 +294,36 @@ impl SandboxLauncher {
         args.push("--tmpfs".to_string());
         args.push("/run/lock".to_string());
 
-        // Forward host X11 and ICE unix domain sockets into sandbox /tmp
-        args.push("--ro-bind-try".to_string());
-        args.push("/tmp/.X11-unix".to_string());
-        args.push("/tmp/.X11-unix".to_string());
+        if !self.headless {
+            // Forward host X11 and ICE unix domain sockets into sandbox /tmp
+            args.push("--ro-bind-try".to_string());
+            args.push("/tmp/.X11-unix".to_string());
+            args.push("/tmp/.X11-unix".to_string());
 
-        args.push("--ro-bind-try".to_string());
-        args.push("/tmp/.ICE-unix".to_string());
-        args.push("/tmp/.ICE-unix".to_string());
+            args.push("--ro-bind-try".to_string());
+            args.push("/tmp/.ICE-unix".to_string());
+            args.push("/tmp/.ICE-unix".to_string());
 
-        // Forward Wayland / PipeWire / PulseAudio runtime directory if present on host
-        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-            if Path::new(&runtime_dir).exists() {
-                args.push("--ro-bind-try".to_string());
-                args.push(runtime_dir.clone());
-                args.push(runtime_dir);
+            // Forward Wayland / PipeWire / PulseAudio runtime directory if present on host
+            if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+                if Path::new(&runtime_dir).exists() {
+                    args.push("--ro-bind-try".to_string());
+                    args.push(runtime_dir.clone());
+                    args.push(runtime_dir);
+                }
             }
         }
 
-        let overlay_upper = self.case_dir.join("overlay/upper");
-        args.push("--bind".to_string());
-        args.push(overlay_upper.to_string_lossy().to_string());
-        args.push("/root".to_string());
+        if self.ephemeral {
+            // RAM-backed /root: nothing persists to host SSD across sessions
+            args.push("--tmpfs".to_string());
+            args.push("/root".to_string());
+        } else {
+            let overlay_upper = self.case_dir.join("overlay/upper");
+            args.push("--bind".to_string());
+            args.push(overlay_upper.to_string_lossy().to_string());
+            args.push("/root".to_string());
+        }
 
         // 9. Environment variables
         args.push("--setenv".to_string());
@@ -317,64 +347,77 @@ impl SandboxLauncher {
         args.push("TERM".to_string());
         args.push(host_term);
 
-        // Forward and auto-detect GUI display variables (X11 & Wayland)
-        if let Ok(display) = std::env::var("DISPLAY") {
-            args.push("--setenv".to_string());
-            args.push("DISPLAY".to_string());
-            args.push(display);
-        } else if Path::new("/tmp/.X11-unix/X0").exists() {
-            args.push("--setenv".to_string());
-            args.push("DISPLAY".to_string());
-            args.push(":0".to_string());
-        }
+        if self.headless {
+            for var in &[
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "XDG_RUNTIME_DIR",
+                "PULSE_SERVER",
+                "XAUTHORITY",
+            ] {
+                args.push("--unsetenv".to_string());
+                args.push((*var).to_string());
+            }
+        } else {
+            // Forward and auto-detect GUI display variables (X11 & Wayland)
+            if let Ok(display) = std::env::var("DISPLAY") {
+                args.push("--setenv".to_string());
+                args.push("DISPLAY".to_string());
+                args.push(display);
+            } else if Path::new("/tmp/.X11-unix/X0").exists() {
+                args.push("--setenv".to_string());
+                args.push("DISPLAY".to_string());
+                args.push(":0".to_string());
+            }
 
-        if let Ok(wayland_display) = std::env::var("WAYLAND_DISPLAY") {
-            args.push("--setenv".to_string());
-            args.push("WAYLAND_DISPLAY".to_string());
-            args.push(wayland_display);
-        } else if let Ok(ref runtime) = std::env::var("XDG_RUNTIME_DIR") {
-            if Path::new(runtime).join("wayland-0").exists() {
+            if let Ok(wayland_display) = std::env::var("WAYLAND_DISPLAY") {
                 args.push("--setenv".to_string());
                 args.push("WAYLAND_DISPLAY".to_string());
-                args.push("wayland-0".to_string());
+                args.push(wayland_display);
+            } else if let Ok(ref runtime) = std::env::var("XDG_RUNTIME_DIR") {
+                if Path::new(runtime).join("wayland-0").exists() {
+                    args.push("--setenv".to_string());
+                    args.push("WAYLAND_DISPLAY".to_string());
+                    args.push("wayland-0".to_string());
+                }
             }
-        }
 
-        if let Ok(ref runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-            args.push("--setenv".to_string());
-            args.push("XDG_RUNTIME_DIR".to_string());
-            args.push(runtime_dir.clone());
-
-            // Auto-configure PulseAudio / PipeWire audio server
-            let pulse_socket = Path::new(runtime_dir).join("pulse/native");
-            if pulse_socket.exists() {
+            if let Ok(ref runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
                 args.push("--setenv".to_string());
-                args.push("PULSE_SERVER".to_string());
-                args.push(format!("unix:{}", pulse_socket.display()));
-            }
-        }
+                args.push("XDG_RUNTIME_DIR".to_string());
+                args.push(runtime_dir.clone());
 
-        // Forward Desktop Environment integration variables (GNOME, KDE Plasma, DDE / Deepin, XFCE, Cinnamon, MATE)
-        for var in &[
-            "XDG_CURRENT_DESKTOP",
-            "XDG_SESSION_TYPE",
-            "DESKTOP_SESSION",
-            "QT_QPA_PLATFORMTHEME",
-            "QT_QPA_PLATFORM",
-            "GDK_BACKEND",
-        ] {
-            if let Ok(val) = std::env::var(var) {
+                // Auto-configure PulseAudio / PipeWire audio server
+                let pulse_socket = Path::new(runtime_dir).join("pulse/native");
+                if pulse_socket.exists() {
+                    args.push("--setenv".to_string());
+                    args.push("PULSE_SERVER".to_string());
+                    args.push(format!("unix:{}", pulse_socket.display()));
+                }
+            }
+
+            // Forward Desktop Environment integration variables (GNOME, KDE Plasma, DDE / Deepin, XFCE, Cinnamon, MATE)
+            for var in &[
+                "XDG_CURRENT_DESKTOP",
+                "XDG_SESSION_TYPE",
+                "DESKTOP_SESSION",
+                "QT_QPA_PLATFORMTHEME",
+                "QT_QPA_PLATFORM",
+                "GDK_BACKEND",
+            ] {
+                if let Ok(val) = std::env::var(var) {
+                    args.push("--setenv".to_string());
+                    args.push(var.to_string());
+                    args.push(val);
+                }
+            }
+
+            let xauth_path = self.case_dir.join("overlay/upper/.Xauthority");
+            if xauth_path.exists() {
                 args.push("--setenv".to_string());
-                args.push(var.to_string());
-                args.push(val);
+                args.push("XAUTHORITY".to_string());
+                args.push("/root/.Xauthority".to_string());
             }
-        }
-
-        let xauth_path = self.case_dir.join("overlay/upper/.Xauthority");
-        if xauth_path.exists() {
-            args.push("--setenv".to_string());
-            args.push("XAUTHORITY".to_string());
-            args.push("/root/.Xauthority".to_string());
         }
 
         // Disable internal nested namespace sandboxing (VOLT outer sandbox provides isolation)

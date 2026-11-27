@@ -46,6 +46,15 @@ impl ReportGenerator {
             case.metadata.operation_mode.to_uppercase()
         ));
         doc.push_str(&format!(
+            "| **Isolation Backend** | `{}`{} |\n",
+            case.metadata.backend,
+            case.metadata
+                .image
+                .as_ref()
+                .map(|i| format!(" (`{}`)", i))
+                .unwrap_or_default()
+        ));
+        doc.push_str(&format!(
             "| **Case Initialized** | `{}` |\n",
             case.metadata.created_at
         ));

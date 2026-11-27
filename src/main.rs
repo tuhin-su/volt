@@ -12,7 +12,7 @@ use volt::evidence::{EvidenceManifest, EvidenceVault, HashChain, ReportGenerator
 use volt::hwgen::HardwareProfile;
 use volt::network::{ProxyConfig, ProxyManager, TcpdumpManager};
 use volt::recorder::PtyRecorder;
-use volt::sandbox::{Preflight, SandboxLauncher, SandboxMounts};
+use volt::sandbox::{seccomp, FilesystemDiff, Preflight, SandboxLauncher, SandboxMounts};
 use volt::screenshot::{IntervalScreenshotWorker, ScreenshotEngine};
 use volt::utils::logging::init_logging;
 
@@ -345,10 +345,24 @@ async fn handle_start(
     let session_start_hash = vault.record_event("SESSION_START", &case.metadata.genesis_hash)?;
     tracing::info!("Session registered in hash chain: {}", session_start_hash);
 
-    // 5. Start always-on background packet capture
-    let tcpdump_mgr = TcpdumpManager::new(case.pcaps_dir(), config.pcap_rotate_mb);
-    let tcpdump_child = tcpdump_mgr.spawn().ok();
-    let tcpdump_pid = tcpdump_child.as_ref().map(|c| c.id());
+    // 5. Start always-on background packet capture.
+    //    In system-network mode, capture immediately on host interfaces.
+    //    In isolated proxy mode, defer tcpdump until bwrap spawns so we can attach
+    //    directly into its unshared network namespace via nsenter.
+    let has_proxy_isolation = parsed_proxy.is_some();
+    let shared_tcpdump_child: Arc<std::sync::Mutex<Option<std::process::Child>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let mut initial_tcpdump_pid = None;
+
+    if !has_proxy_isolation {
+        let tcpdump_mgr = TcpdumpManager::new(case.pcaps_dir(), config.pcap_rotate_mb);
+        if let Ok(child) = tcpdump_mgr.spawn() {
+            initial_tcpdump_pid = Some(child.id());
+            if let Ok(mut g) = shared_tcpdump_child.lock() {
+                *g = Some(child);
+            }
+        }
+    }
 
     let running_flag = Arc::new(AtomicBool::new(true));
 
@@ -384,8 +398,9 @@ async fn handle_start(
         &profile.name,
         &case.metadata.operation_mode,
     );
-    session_info.tcpdump_pid = tcpdump_pid;
-    session_info.save(SessionInfo::session_file(&case.dir))?;
+    session_info.tcpdump_pid = initial_tcpdump_pid;
+    let session_file_path = SessionInfo::session_file(&case.dir);
+    session_info.save(&session_file_path)?;
 
     println!("⚡ VOLT Sandbox Session Active");
     println!("  Case:         {}", case_name);
@@ -402,7 +417,7 @@ async fn handle_start(
         println!("  Network:      SYSTEM (direct host network)");
     }
     println!("  Identity:     {} ({})", profile.name, profile.hostname);
-    println!("  Recording:    EVERYTHING (Terminal I/O + PCAP + Screenshots + Hash Chain)");
+    println!("  Recording:    EVERYTHING (Terminal I/O + PCAP + Screenshots + File Diff + Hash Chain)");
     println!(
         "  Multi-Term:   Open other terminals and run: volt exec --case {}",
         case_name
@@ -413,10 +428,12 @@ async fn handle_start(
     let proxy_manager = if let Some(cfg) = parsed_proxy {
         let mut pm = ProxyManager::new(&case.dir, cfg);
         if !pm.is_upstream_reachable() {
-            eprintln!(
-                "⚠️  [VOLT] Warning: Upstream proxy {} is not currently reachable on the host.",
+            let warn_msg = format!(
+                "Upstream proxy {} is not currently reachable on the host",
                 pm.config.upstream_addr()
             );
+            eprintln!("⚠️  [VOLT] Warning: {}.", warn_msg);
+            let _ = vault.record_event("PROXY_WARNING", &warn_msg);
         }
         pm.start_bridge()?;
         Some(pm)
@@ -424,15 +441,55 @@ async fn handle_start(
         None
     };
 
-    // 8. Build bubblewrap command and launch inside PTY recorder
+    // 7.75 Snapshot overlay/upper before session for file_changes.jsonl diff
+    let file_diff = FilesystemDiff::snapshot_before(&case.dir)?;
+
+    // 8. Build bubblewrap command with seccomp BPF filter and launch inside PTY recorder
+    use std::os::fd::AsRawFd;
+    let seccomp_fd = seccomp::create_seccomp_fd().ok().flatten();
     let launcher = SandboxLauncher::new(&case.dir, profile).with_proxy(&case.metadata.proxy);
-    let bwrap_args = launcher.build_bwrap_args(&mounts, None);
+    let bwrap_args = launcher.build_bwrap_args_with_seccomp(
+        &mounts,
+        None,
+        seccomp_fd.as_ref().map(|f| f.as_raw_fd()),
+    );
 
     let mut full_command = vec!["bwrap".to_string()];
     full_command.extend(bwrap_args);
 
     let pty_recorder = PtyRecorder::new(case.evidence_dir().join("terminal_stream_primary.jsonl"));
-    let exit_code = match pty_recorder.run_session(&full_command, vault.clone()) {
+    let pcaps_for_hook = case.pcaps_dir();
+    let rotate_mb = config.pcap_rotate_mb;
+    let hook_tcpdump_child = shared_tcpdump_child.clone();
+    let session_file_for_hook = session_file_path.clone();
+    let mut session_info_for_hook = session_info.clone();
+
+    let exit_code = match pty_recorder.run_session_with_hook(&full_command, vault.clone(), move |child_pid| {
+        if has_proxy_isolation {
+            std::thread::spawn(move || {
+                // Wait briefly for bwrap to create its isolated network namespace
+                let host_ns = std::fs::read_link("/proc/self/ns/net").ok();
+                let child_ns_path = format!("/proc/{}/ns/net", child_pid);
+                for _ in 0..20 {
+                    if let (Some(ref h), Ok(c)) = (&host_ns, std::fs::read_link(&child_ns_path)) {
+                        if &c != h {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                let mgr = TcpdumpManager::new(&pcaps_for_hook, rotate_mb).with_sandbox_pid(child_pid);
+                if let Ok(td_child) = mgr.spawn() {
+                    session_info_for_hook.container_pid = Some(child_pid);
+                    session_info_for_hook.tcpdump_pid = Some(td_child.id());
+                    let _ = session_info_for_hook.save(&session_file_for_hook);
+                    if let Ok(mut g) = hook_tcpdump_child.lock() {
+                        *g = Some(td_child);
+                    }
+                }
+            });
+        }
+    }) {
         Ok(code) => code,
         Err(e) => {
             tracing::warn!("bwrap container launch error: {}", e);
@@ -441,15 +498,23 @@ async fn handle_start(
             pty_recorder.run_session(&fallback_cmd, vault.clone())?
         }
     };
+    drop(seccomp_fd);
 
-    // 9. Shutdown capture daemons and proxy bridge cleanly
+    // 9. Record filesystem changes (file_changes.jsonl) into evidence vault
+    if let Err(e) = file_diff.diff_and_record(&case.evidence_dir(), vault.clone()) {
+        tracing::warn!("Failed to record file_changes.jsonl: {}", e);
+    }
+
+    // 10. Shutdown capture daemons and proxy bridge cleanly
     if let Some(mut pm) = proxy_manager {
         pm.stop();
     }
     running_flag.store(false, Ordering::Relaxed);
-    if let Some(mut child) = tcpdump_child {
-        let _ = child.kill();
-        let _ = child.wait();
+    if let Ok(mut g) = shared_tcpdump_child.lock() {
+        if let Some(mut child) = g.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     // Capture exit screenshot
@@ -489,6 +554,14 @@ fn handle_exec(
     }
 
     let session_info = SessionInfo::load(&session_file)?;
+    if !session_info.is_pid_alive() {
+        let _ = std::fs::remove_file(&session_file);
+        anyhow::bail!(
+            "Stale session file found (master PID {} is no longer running). Start a fresh session with: volt start --case {}",
+            session_info.pid,
+            case_name
+        );
+    }
     let term_tag = label.unwrap_or_else(|| "subterminal");
     let term_id = format!("{}_{}", term_tag, uuid::Uuid::new_v4().simple());
 
@@ -508,11 +581,17 @@ fn handle_exec(
         term_id
     );
 
-    // Load hardware profile & mounts for secondary terminal
+    // Load hardware profile & mounts for secondary terminal (with seccomp BPF enforcement)
+    use std::os::fd::AsRawFd;
+    let seccomp_fd = seccomp::create_seccomp_fd().ok().flatten();
     let profile = HardwareProfile::load_or_preset(&session_info.hardware_profile)?;
     let mounts = SandboxMounts::prepare(&case.dir, &profile)?;
     let launcher = SandboxLauncher::new(&case.dir, profile).with_proxy(&case.metadata.proxy);
-    let bwrap_args = launcher.build_bwrap_args(&mounts, cmd);
+    let bwrap_args = launcher.build_bwrap_args_with_seccomp(
+        &mounts,
+        cmd,
+        seccomp_fd.as_ref().map(|f| f.as_raw_fd()),
+    );
 
     let mut full_command = vec!["bwrap".to_string()];
     full_command.extend(bwrap_args);
@@ -533,6 +612,7 @@ fn handle_exec(
             pty_recorder.run_session(&fallback_cmd, vault.clone())?
         }
     };
+    drop(seccomp_fd);
 
     let detach_hash = vault.record_event(
         "TERMINAL_DETACH",
@@ -630,8 +710,6 @@ fn handle_report(
         )?
     };
 
-    let md_report = ReportGenerator::generate_markdown(&case, &manifest)?;
-
     let out_path = output.unwrap_or_else(|| {
         case.reports_dir().join(format!(
             "{}_audit_report.{}",
@@ -641,12 +719,10 @@ fn handle_report(
     });
 
     if format == "html" {
-        let html = format!(
-            "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Forensic Audit Report - {}</title><style>body{{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;line-height:1.6;color:#1e293b}}table{{border-collapse:collapse;width:100%;margin:1.5rem 0}}th,td{{border:1px solid #cbd5e1;padding:8px 12px;text-align:left}}th{{background:#f1f5f9}}code{{background:#f1f5f9;padding:2px 6px;border-radius:4px}}pre{{background:#0f172a;color:#f8fafc;padding:1rem;border-radius:6px;overflow-x:auto}}blockquote{{border-left:4px solid #3b82f6;margin:0;padding-left:1rem;color:#475569}}</style></head><body><pre style='background:none;color:inherit;white-space:pre-wrap'>{}</pre></body></html>",
-            case_name, md_report
-        );
+        let html = ReportGenerator::generate_html(&case, &manifest)?;
         std::fs::write(&out_path, html)?;
     } else {
+        let md_report = ReportGenerator::generate_markdown(&case, &manifest)?;
         std::fs::write(&out_path, md_report)?;
     }
 

@@ -95,8 +95,46 @@ impl ReportGenerator {
             "| **Filesystem Sandbox** | OverlayFS Copy-on-Write (Host strictly unmodified) |\n",
         );
         doc.push_str("| **Process Namespace** | Isolated (Host processes invisible) |\n");
-        doc.push_str("| **Network Mode** | Shared Host Wire Stack (Full raw capture enabled) |\n");
+        let net_desc = if case.metadata.proxy.eq_ignore_ascii_case("none")
+            || case.metadata.proxy.trim().is_empty()
+        {
+            "Direct System Host Network".to_string()
+        } else {
+            format!("Isolated NetNS -> Proxy ({})", case.metadata.proxy)
+        };
+        doc.push_str(&format!("| **Network Mode** | {} |\n", net_desc));
+        doc.push_str("| **Security Hardening** | Seccomp cBPF + Dropped Privileged Capabilities |\n");
         doc.push_str("| **Privilege Escalation** | UID 0 User Namespace with Shimmed Sudo |\n\n");
+
+        // Optional: Filesystem Changes summary if file_changes.jsonl exists
+        let file_changes_path = case.evidence_dir().join("file_changes.jsonl");
+        if file_changes_path.exists() {
+            if let Ok(fc_content) = fs::read_to_string(&file_changes_path) {
+                let mut fc_rows = Vec::new();
+                for line in fc_content.lines().filter(|l| !l.trim().is_empty()) {
+                    if let Ok(ev) = serde_json::from_str::<serde_json::Value>(line) {
+                        fc_rows.push(ev);
+                    }
+                }
+                if !fc_rows.is_empty() {
+                    doc.push_str("## 3b. Filesystem Changes Audit (`file_changes.jsonl`)\n\n");
+                    doc.push_str("| Event | Path | Size (Bytes) | SHA-256 |\n");
+                    doc.push_str("|---|---|:---:|---|\n");
+                    for ev in fc_rows.iter().take(200) {
+                        let kind = ev.get("event").and_then(|v| v.as_str()).unwrap_or("-");
+                        let path = ev.get("path").and_then(|v| v.as_str()).unwrap_or("-");
+                        let size = ev
+                            .get("size_bytes")
+                            .and_then(|v| v.as_u64())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| "-".to_string());
+                        let sha = ev.get("sha256").and_then(|v| v.as_str()).unwrap_or("-");
+                        doc.push_str(&format!("| `{}` | `{}` | {} | `{}` |\n", kind, path, size, sha));
+                    }
+                    doc.push_str("\n");
+                }
+            }
+        }
 
         // 4. Chronological Hash Chain Event Log
         doc.push_str("## 4. Chronological Event Timeline (Audit Log)\n\n");
@@ -182,4 +220,141 @@ impl ReportGenerator {
         fs::write(&report_path, md)?;
         Ok(report_path)
     }
+
+    /// Generate a proper semantic HTML forensic report from the Markdown audit report
+    /// (tables, headings, blockquotes, code fences, inline code, bold, and HTML escaping).
+    pub fn generate_html(case: &Case, manifest: &EvidenceManifest) -> Result<String> {
+        let md = Self::generate_markdown(case, manifest)?;
+        let body = markdown_to_html(&md);
+        Ok(format!(
+            "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Forensic Audit Report - {}</title>\
+            <style>body{{font-family:system-ui,-apple-system,sans-serif;max-width:1000px;margin:2rem auto;padding:0 1.25rem;line-height:1.6;color:#1e293b;background:#fff}}\
+            h1{{border-bottom:2px solid #0f172a;padding-bottom:.5rem}}h2{{margin-top:2rem;border-bottom:1px solid #cbd5e1;padding-bottom:.25rem}}\
+            table{{border-collapse:collapse;width:100%;margin:1.25rem 0;font-size:.92rem}}th,td{{border:1px solid #cbd5e1;padding:8px 12px;text-align:left;vertical-align:top}}\
+            th{{background:#f1f5f9;font-weight:600}}tr:nth-child(even){{background:#f8fafc}}\
+            code{{background:#f1f5f9;padding:2px 6px;border-radius:4px;font-family:ui-monospace,monospace;font-size:.88em}}\
+            pre{{background:#0f172a;color:#f8fafc;padding:1rem;border-radius:6px;overflow-x:auto}}pre code{{background:none;padding:0;color:inherit}}\
+            blockquote{{border-left:4px solid #3b82f6;margin:1rem 0;padding:.5rem 1rem;background:#f8fafc;color:#334155}}\
+            hr{{border:none;border-top:1px solid #cbd5e1;margin:1.5rem 0}}</style></head>\
+            <body>{}</body></html>",
+            escape_html(&case.metadata.case_name),
+            body
+        ))
+    }
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn render_inline(s: &str) -> String {
+    let escaped = escape_html(s);
+    // Split on backticks first so bold inside code isn't interpreted
+    let mut out = String::new();
+    let mut parts = escaped.split('`');
+    let mut is_code = false;
+    while let Some(seg) = parts.next() {
+        if is_code {
+            out.push_str("<code>");
+            out.push_str(seg);
+            out.push_str("</code>");
+        } else {
+            // Replace **bold**
+            let mut rest = seg;
+            while let Some(start) = rest.find("**") {
+                out.push_str(&rest[..start]);
+                let after = &rest[start + 2..];
+                if let Some(end) = after.find("**") {
+                    out.push_str("<strong>");
+                    out.push_str(&after[..end]);
+                    out.push_str("</strong>");
+                    rest = &after[end + 2..];
+                } else {
+                    out.push_str("**");
+                    rest = after;
+                    break;
+                }
+            }
+            out.push_str(rest);
+        }
+        is_code = !is_code;
+    }
+    out
+}
+
+fn markdown_to_html(md: &str) -> String {
+    let mut out = String::new();
+    let lines: Vec<&str> = md.lines().collect();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+
+        // Fenced code block
+        if line.trim_start().starts_with("```") {
+            out.push_str("<pre><code>");
+            i += 1;
+            while i < lines.len() && !lines[i].trim_start().starts_with("```") {
+                out.push_str(&escape_html(lines[i]));
+                out.push('\n');
+                i += 1;
+            }
+            out.push_str("</code></pre>\n");
+            i += 1;
+            continue;
+        }
+
+        // Table block (line starting with | and next line is separator |---|)
+        if line.trim_start().starts_with('|')
+            && i + 1 < lines.len()
+            && lines[i + 1].trim_start().starts_with('|')
+            && lines[i + 1].contains("---")
+        {
+            out.push_str("<table><thead><tr>");
+            for cell in line.trim().trim_matches('|').split('|') {
+                out.push_str("<th>");
+                out.push_str(&render_inline(cell.trim()));
+                out.push_str("</th>");
+            }
+            out.push_str("</tr></thead><tbody>\n");
+            i += 2; // skip header and separator
+            while i < lines.len() && lines[i].trim_start().starts_with('|') {
+                out.push_str("<tr>");
+                for cell in lines[i].trim().trim_matches('|').split('|') {
+                    out.push_str("<td>");
+                    out.push_str(&render_inline(cell.trim()));
+                    out.push_str("</td>");
+                }
+                out.push_str("</tr>\n");
+                i += 1;
+            }
+            out.push_str("</tbody></table>\n");
+            continue;
+        }
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        if trimmed == "---" {
+            out.push_str("<hr>\n");
+        } else if let Some(h) = trimmed.strip_prefix("### ") {
+            out.push_str(&format!("<h3>{}</h3>\n", render_inline(h)));
+        } else if let Some(h) = trimmed.strip_prefix("## ") {
+            out.push_str(&format!("<h2>{}</h2>\n", render_inline(h)));
+        } else if let Some(h) = trimmed.strip_prefix("# ") {
+            out.push_str(&format!("<h1>{}</h1>\n", render_inline(h)));
+        } else if let Some(bq) = trimmed.strip_prefix("> ") {
+            out.push_str(&format!("<blockquote>{}</blockquote>\n", render_inline(bq)));
+        } else {
+            out.push_str(&format!("<p>{}</p>\n", render_inline(trimmed)));
+        }
+        i += 1;
+    }
+
+    out
 }

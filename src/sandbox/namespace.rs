@@ -30,7 +30,25 @@ impl SandboxLauncher {
         mounts: &SandboxMounts,
         user_command: Option<&str>,
     ) -> Vec<String> {
+        self.build_bwrap_args_with_seccomp(mounts, user_command, None)
+    }
+
+    /// Build the bwrap command argument list with optional seccomp BPF fd.
+    pub fn build_bwrap_args_with_seccomp(
+        &self,
+        mounts: &SandboxMounts,
+        user_command: Option<&str>,
+        seccomp_fd: Option<i32>,
+    ) -> Vec<String> {
         let mut args: Vec<String> = Vec::new();
+
+        // Ensure sandbox processes terminate if the parent VOLT process dies
+        args.push("--die-with-parent".to_string());
+
+        if let Some(fd) = seccomp_fd {
+            args.push("--seccomp".to_string());
+            args.push(fd.to_string());
+        }
 
         // Retain capabilities if running as root or privileged
         let is_root = nix::unistd::geteuid().is_root();
@@ -38,14 +56,28 @@ impl SandboxLauncher {
         let has_proxy = parsed_proxy.is_some();
 
         if is_root {
-            // When running as root, retain capabilities over host network when using system network,
-            // or isolate the network namespace completely when a proxy is active.
+            // Drop all capabilities first, then grant only the minimal safe set.
+            // Dangerous caps (CAP_SYS_ADMIN, CAP_SYS_PTRACE, CAP_SYS_MODULE, CAP_BPF, etc.) stay dropped.
             args.push("--unshare-pid".to_string());
             args.push("--unshare-ipc".to_string());
             args.push("--unshare-uts".to_string());
             args.push("--unshare-cgroup-try".to_string());
-            args.push("--cap-add".to_string());
+            args.push("--cap-drop".to_string());
             args.push("ALL".to_string());
+            for cap in &[
+                "cap_net_bind_service",
+                "cap_net_raw",
+                "cap_net_admin",
+                "cap_dac_override",
+                "cap_chown",
+                "cap_fowner",
+                "cap_setuid",
+                "cap_setgid",
+                "cap_sys_chroot",
+            ] {
+                args.push("--cap-add".to_string());
+                args.push(cap.to_string());
+            }
             if has_proxy {
                 args.push("--unshare-net".to_string());
             }

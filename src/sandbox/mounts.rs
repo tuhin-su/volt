@@ -880,11 +880,170 @@ if __name__ == '__main__':
 "#;
         Self::write_executable_shim(&dir.join("volt-proxy-bridge"), bridge_script)?;
 
+        // LD_PRELOAD tproxy hook source — force-routes non-proxy-aware TCP apps through SOCKS5
+        // Handles non-blocking sockets safely by saving/restoring O_NONBLOCK during handshake.
+        let preload_src = r#"/*
+ * VOLT tproxy hook — LD_PRELOAD shim forcing outbound IPv4 TCP through SOCKS5
+ * and blocking non-loopback UDP/IPv6 bypass attempts inside sandbox.
+ */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <string.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <stdint.h>
+#include <errno.h>
+
+static int (*real_connect)(int, const struct sockaddr *, socklen_t) = NULL;
+
+static int read_exact(int fd, unsigned char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = read(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static int write_exact(int fd, const unsigned char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static int socks5_handshake(int fd, const struct in_addr *dst_ip, uint16_t port) {
+    unsigned char greet[3] = {0x05, 0x01, 0x00};
+    if (write_exact(fd, greet, 3) != 0) return -1;
+
+    unsigned char resp[2];
+    if (read_exact(fd, resp, 2) != 0 || resp[0] != 0x05 || resp[1] != 0x00) return -1;
+
+    unsigned char req[10];
+    req[0] = 0x05; req[1] = 0x01; req[2] = 0x00; req[3] = 0x01;
+    memcpy(req + 4, &dst_ip->s_addr, 4);
+    req[8] = (unsigned char)((port >> 8) & 0xff);
+    req[9] = (unsigned char)(port & 0xff);
+    if (write_exact(fd, req, 10) != 0) return -1;
+
+    unsigned char hdr[4];
+    if (read_exact(fd, hdr, 4) != 0 || hdr[1] != 0x00) return -1;
+
+    if (hdr[3] == 0x01) {
+        unsigned char rest[6];
+        if (read_exact(fd, rest, 6) != 0) return -1;
+    } else if (hdr[3] == 0x03) {
+        unsigned char dlen = 0;
+        if (read_exact(fd, &dlen, 1) != 0) return -1;
+        unsigned char skip[257];
+        if (read_exact(fd, skip, (size_t)dlen + 2) != 0) return -1;
+    } else if (hdr[3] == 0x04) {
+        unsigned char rest[18];
+        if (read_exact(fd, rest, 18) != 0) return -1;
+    }
+    return 0;
+}
+
+int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
+    if (!real_connect)
+        real_connect = dlsym(RTLD_NEXT, "connect");
+    if (!addr)
+        return real_connect(sockfd, addr, addrlen);
+
+    if (addr->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)addr;
+        static const unsigned char lo6[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+        if (memcmp(&sin6->sin6_addr, lo6, 16) != 0) {
+            errno = ENETUNREACH;
+            return -1;
+        }
+        return real_connect(sockfd, addr, addrlen);
+    }
+
+    if (addr->sa_family != AF_INET)
+        return real_connect(sockfd, addr, addrlen);
+
+    const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+    uint32_t dst = ntohl(sin->sin_addr.s_addr);
+    uint16_t dport = ntohs(sin->sin_port);
+
+    if ((dst >> 24) == 127)
+        return real_connect(sockfd, addr, addrlen);
+
+    int type = 0;
+    socklen_t tlen = sizeof(type);
+    if (getsockopt(sockfd, SOL_SOCKET, SO_TYPE, &type, &tlen) != 0 || type != SOCK_STREAM) {
+        /* Fail fast on non-loopback UDP connect */
+        if (type == SOCK_DGRAM) {
+            errno = ENETUNREACH;
+            return -1;
+        }
+        return real_connect(sockfd, addr, addrlen);
+    }
+
+    const char *port_env = getenv("VOLT_PROXY_PORT");
+    if (!port_env)
+        return real_connect(sockfd, addr, addrlen);
+    int proxy_port = atoi(port_env);
+    if (proxy_port <= 0 || proxy_port > 65535)
+        return real_connect(sockfd, addr, addrlen);
+
+    int flags = fcntl(sockfd, F_GETFL, 0);
+    int was_nonblock = (flags >= 0) && (flags & O_NONBLOCK);
+    if (was_nonblock)
+        fcntl(sockfd, F_SETFL, flags & ~O_NONBLOCK);
+
+    struct sockaddr_in proxy_addr;
+    memset(&proxy_addr, 0, sizeof(proxy_addr));
+    proxy_addr.sin_family = AF_INET;
+    proxy_addr.sin_port = htons((uint16_t)proxy_port);
+    proxy_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    int rc = real_connect(sockfd, (struct sockaddr *)&proxy_addr, sizeof(proxy_addr));
+    if (rc == 0) {
+        if (socks5_handshake(sockfd, &sin->sin_addr, dport) != 0) {
+            errno = ECONNREFUSED;
+            rc = -1;
+        }
+    }
+
+    if (was_nonblock) {
+        int saved_errno = errno;
+        fcntl(sockfd, F_SETFL, flags);
+        errno = saved_errno;
+    }
+    return rc;
+}
+"#;
+        Self::write_executable_shim(&dir.join("volt_tproxy.c"), preload_src)?;
+
         let entry_script = r#"#!/bin/bash
 # VOLT In-Container Proxy Bridge Entrypoint
 # Relays local loopback proxy port inside --unshare-net to host proxy Unix socket
 SOCK="/run/volt-proxy/proxy.sock"
 PORT="${VOLT_PROXY_PORT:-1080}"
+
+# Block IPv6 inside sandbox netns when writable
+if command -v sysctl >/dev/null 2>&1; then
+    sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null 2>&1 || true
+    sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1 || true
+fi
+
 if [ -S "$SOCK" ]; then
     if command -v python3 >/dev/null 2>&1; then
         /volt-shims/volt-proxy-bridge "$SOCK" "$PORT" >/dev/null 2>&1 &
@@ -897,6 +1056,16 @@ if [ -S "$SOCK" ]; then
         sleep 0.1
     fi
 fi
+
+# Compile and inject LD_PRELOAD tproxy hook so non-proxy-aware apps cannot bypass proxy
+TPROXY_SO="/tmp/volt_tproxy_${PORT}.so"
+if [ ! -f "$TPROXY_SO" ] && command -v gcc >/dev/null 2>&1; then
+    gcc -shared -fPIC -O2 -o "$TPROXY_SO" /volt-shims/volt_tproxy.c -ldl >/dev/null 2>&1 || true
+fi
+if [ -f "$TPROXY_SO" ]; then
+    export LD_PRELOAD="$TPROXY_SO${LD_PRELOAD:+:$LD_PRELOAD}"
+fi
+
 exec "$@"
 "#;
         Self::write_executable_shim(&dir.join("volt-proxy-entry.sh"), entry_script)?;

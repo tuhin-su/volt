@@ -36,8 +36,18 @@ impl SessionInfo {
     }
 
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::io::Write;
+        let path = path.as_ref();
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(path, json)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
         Ok(())
     }
 
@@ -45,6 +55,10 @@ impl SessionInfo {
         let content = fs::read_to_string(path)?;
         let info = serde_json::from_str(&content)?;
         Ok(info)
+    }
+
+    pub fn is_pid_alive(&self) -> bool {
+        Path::new(&format!("/proc/{}", self.pid)).exists()
     }
 
     pub fn session_file(case_dir: &Path) -> PathBuf {

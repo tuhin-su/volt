@@ -1,4 +1,5 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
+use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -75,13 +76,20 @@ impl HashChain {
         })
     }
 
-    /// Append a new event to the chain
+    /// Append a new event to the chain with monotonic timestamp enforcement.
     pub fn append(&self, event_type: &str, payload_hash: &str) -> Result<ChainBlock> {
-        let mut last_guard = self.last_block.lock().unwrap();
-        let prev = last_guard.as_ref().expect("Genesis block must exist");
+        let mut last_guard = self
+            .last_block
+            .lock()
+            .map_err(|_| anyhow::anyhow!("HashChain mutex poisoned"))?;
+        let prev = last_guard
+            .as_ref()
+            .context("HashChain invariant violated: genesis block missing")?;
 
         let index = prev.index + 1;
-        let timestamp = now_rfc3339();
+        let now = now_rfc3339();
+        // Clamp timestamp monotonically so host clock skew backwards cannot reorder blocks
+        let timestamp = clamp_monotonic_timestamp(&prev.timestamp, &now);
         let prev_hash = prev.block_hash.clone();
 
         let raw = format!(
@@ -105,7 +113,7 @@ impl HashChain {
             .open(&self.file_path)?;
         let json = serde_json::to_string(&new_block)?;
         writeln!(file, "{}", json)?;
-        file.sync_all()?; // Immediate fsync for evidence integrity
+        file.sync_all()?;
 
         *last_guard = Some(new_block.clone());
         Ok(new_block)
@@ -115,18 +123,18 @@ impl HashChain {
     pub fn current_tip(&self) -> String {
         self.last_block
             .lock()
-            .unwrap()
-            .as_ref()
-            .map(|b| b.block_hash.clone())
+            .ok()
+            .and_then(|g| g.as_ref().map(|b| b.block_hash.clone()))
             .unwrap_or_default()
     }
 
-    /// Verify an entire chain file on disk
+    /// Verify an entire chain file on disk (indexes, links, hashes, and monotonic timestamps)
     pub fn verify_file<P: AsRef<Path>>(file_path: P) -> Result<u64> {
         let file = File::open(file_path)?;
         let reader = BufReader::new(file);
         let mut count = 0u64;
         let mut expected_prev_hash: Option<String> = None;
+        let mut prev_ts: Option<chrono::DateTime<chrono::FixedOffset>> = None;
 
         for (line_idx, line) in reader.lines().enumerate() {
             let line_str = line?;
@@ -135,7 +143,6 @@ impl HashChain {
             }
             let block: ChainBlock = serde_json::from_str(&line_str)?;
 
-            // Check index
             if block.index != count {
                 bail!(
                     "Chain verification failed at line {}: expected block index {} but found {}",
@@ -145,7 +152,20 @@ impl HashChain {
                 );
             }
 
-            // Check previous hash link
+            if let Ok(ts) = DateTime::parse_from_rfc3339(&block.timestamp) {
+                if let Some(prev) = prev_ts {
+                    if ts < prev {
+                        bail!(
+                            "Non-monotonic timestamp detected at block {}: {} < {}",
+                            block.index,
+                            block.timestamp,
+                            prev.to_rfc3339()
+                        );
+                    }
+                }
+                prev_ts = Some(ts);
+            }
+
             if let Some(prev) = expected_prev_hash {
                 if block.prev_hash != prev {
                     bail!(
@@ -156,7 +176,6 @@ impl HashChain {
                     );
                 }
             } else if block.index == 0 {
-                // Genesis block
                 let expected_genesis = sha256_bytes(
                     format!("0:{}:{}:{}", block.timestamp, "GENESIS", block.payload_hash)
                         .as_bytes(),
@@ -166,7 +185,6 @@ impl HashChain {
                 }
             }
 
-            // Recalculate block hash for non-genesis
             if block.index > 0 {
                 let raw = format!(
                     "{}:{}:{}:{}:{}",
@@ -192,5 +210,15 @@ impl HashChain {
         }
 
         Ok(count)
+    }
+}
+
+fn clamp_monotonic_timestamp(prev_rfc3339: &str, now_rfc3339: &str) -> String {
+    match (
+        DateTime::parse_from_rfc3339(prev_rfc3339),
+        DateTime::parse_from_rfc3339(now_rfc3339),
+    ) {
+        (Ok(prev), Ok(now)) if now < prev => prev_rfc3339.to_string(),
+        _ => now_rfc3339.to_string(),
     }
 }

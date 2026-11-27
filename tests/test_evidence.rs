@@ -343,3 +343,168 @@ async fn test_proxy_manager_unix_to_tcp_bridge() {
     pm.stop();
     assert!(!sock_path.exists());
 }
+
+#[tokio::test]
+async fn test_proxy_socks5_to_http_connect_translation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, UnixStream};
+    use volt::network::{ProxyConfig, ProxyManager};
+
+    // Mock upstream HTTP CONNECT proxy verifying Basic auth + tunnel forwarding
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut req_buf = Vec::new();
+            let mut b = [0u8; 1];
+            while sock.read_exact(&mut b).await.is_ok() {
+                req_buf.push(b[0]);
+                if req_buf.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let req_str = String::from_utf8_lossy(&req_buf);
+            assert!(req_str.starts_with("CONNECT example.com:443 HTTP/1.1"));
+            assert!(req_str.contains("Proxy-Authorization: Basic "));
+            sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let mut payload = [0u8; 4];
+            if sock.read_exact(&mut payload).await.is_ok() && &payload == b"PING" {
+                let _ = sock.write_all(b"PONG").await;
+            }
+        }
+    });
+
+    let tmp = tempdir().unwrap();
+    let cfg = ProxyConfig::parse(&format!("http://alice:secret@127.0.0.1:{}", port))
+        .unwrap()
+        .unwrap();
+    let mut pm = ProxyManager::new(tmp.path(), cfg);
+    let sock_path = pm.start_bridge().unwrap();
+
+    let mut client = UnixStream::connect(&sock_path).await.unwrap();
+    // 1. SOCKS5 greeting (no auth)
+    client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut greet_resp = [0u8; 2];
+    client.read_exact(&mut greet_resp).await.unwrap();
+    assert_eq!(greet_resp, [0x05, 0x00]);
+
+    // 2. SOCKS5 CONNECT example.com:443 (ATYP=0x03 domain)
+    let mut req = vec![0x05, 0x01, 0x00, 0x03, 11];
+    req.extend_from_slice(b"example.com");
+    req.extend_from_slice(&443u16.to_be_bytes());
+    client.write_all(&req).await.unwrap();
+
+    let mut rep = [0u8; 10];
+    client.read_exact(&mut rep).await.unwrap();
+    assert_eq!(rep[0], 0x05);
+    assert_eq!(rep[1], 0x00); // succeeded
+
+    // 3. Verify tunnel traffic through HTTP proxy
+    client.write_all(b"PING").await.unwrap();
+    let mut pong = [0u8; 4];
+    client.read_exact(&mut pong).await.unwrap();
+    assert_eq!(&pong, b"PONG");
+
+    pm.stop();
+}
+
+#[test]
+fn test_filesystem_diff_records_file_changes() {
+    use std::sync::Arc;
+    use volt::sandbox::FilesystemDiff;
+
+    let tmp = tempdir().unwrap();
+    let profile = HardwareProfile::virtualbox();
+    let case = Case::init(
+        tmp.path(),
+        "DIFF-TEST-001",
+        "Analyst",
+        &profile.name,
+        "malware",
+        None,
+        None,
+        None,
+        Some("none".to_string()),
+    )
+    .unwrap();
+
+    let upper = case.overlay_upper_dir();
+    std::fs::write(upper.join("existing.txt"), b"original").unwrap();
+    std::fs::write(upper.join("todelete.txt"), b"bye").unwrap();
+
+    let diff = FilesystemDiff::snapshot_before(&case.dir).unwrap();
+
+    std::fs::write(upper.join("dropped_payload.bin"), b"MZ_FAKE_PAYLOAD").unwrap();
+    std::fs::write(upper.join("existing.txt"), b"modified_content_here").unwrap();
+    std::fs::remove_file(upper.join("todelete.txt")).unwrap();
+
+    let vault = Arc::new(EvidenceVault::open(&case).unwrap());
+    let out_path = diff.diff_and_record(&case.evidence_dir(), vault).unwrap();
+    assert!(out_path.exists());
+
+    let content = std::fs::read_to_string(&out_path).unwrap();
+    assert!(content.contains("\"created\""));
+    assert!(content.contains("dropped_payload.bin"));
+    assert!(content.contains("\"modified\""));
+    assert!(content.contains("existing.txt"));
+    assert!(content.contains("\"deleted\""));
+    assert!(content.contains("todelete.txt"));
+}
+
+#[test]
+fn test_seccomp_bpf_and_case_validation_and_html_report() {
+    use volt::sandbox::seccomp;
+
+    // 1. Seccomp BPF bytes + FD
+    let bpf = seccomp::build_seccomp_bpf_bytes();
+    assert!(!bpf.is_empty());
+    assert_eq!(bpf.len() % 8, 0);
+    let fd = seccomp::create_seccomp_fd().unwrap();
+    assert!(fd.is_some());
+
+    // 2. Case name traversal rejection
+    let tmp = tempdir().unwrap();
+    let profile = HardwareProfile::virtualbox();
+    assert!(Case::init(
+        tmp.path(),
+        "../../../etc",
+        "Analyst",
+        &profile.name,
+        "forensics",
+        None,
+        None,
+        None,
+        None,
+    )
+    .is_err());
+
+    // 3. Proper semantic HTML report generation
+    let case = Case::init(
+        tmp.path(),
+        "HTML-TEST-001",
+        "Analyst",
+        &profile.name,
+        "forensics",
+        None,
+        None,
+        None,
+        Some("socks5h://127.0.0.1:9050".to_string()),
+    )
+    .unwrap();
+    let vault = EvidenceVault::open(&case).unwrap();
+    let tip = vault.chain.current_tip();
+    let manifest = volt::evidence::EvidenceManifest::build(
+        &case.dir,
+        &case.metadata.case_name,
+        &case.metadata.investigator,
+        &case.metadata.hardware_profile,
+        &tip,
+    )
+    .unwrap();
+    let html = volt::evidence::ReportGenerator::generate_html(&case, &manifest).unwrap();
+    assert!(html.contains("<table>"));
+    assert!(html.contains("<h1>"));
+    assert!(!html.contains("<pre style='background:none"));
+}

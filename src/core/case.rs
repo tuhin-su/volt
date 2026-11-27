@@ -40,6 +40,24 @@ pub struct Case {
 }
 
 impl Case {
+    /// Validate that a case identifier cannot traverse out of the cases directory.
+    pub fn validate_case_name(case_name: &str) -> Result<()> {
+        if case_name.is_empty()
+            || case_name == "."
+            || case_name == ".."
+            || case_name.contains('/')
+            || case_name.contains('\\')
+            || case_name.contains('\0')
+            || case_name.contains("..")
+        {
+            anyhow::bail!(
+                "Invalid case identifier '{}': must not be empty or contain path separators / '..'",
+                case_name
+            );
+        }
+        Ok(())
+    }
+
     /// Initialize a new evidence case directory
     pub fn init<P: AsRef<Path>>(
         base_dir: P,
@@ -52,6 +70,7 @@ impl Case {
         evidence_id: Option<String>,
         proxy: Option<String>,
     ) -> Result<Self> {
+        Self::validate_case_name(case_name)?;
         let case_dir = base_dir.as_ref().join(case_name);
         if case_dir.exists() {
             anyhow::bail!("Case directory {:?} already exists!", case_dir);

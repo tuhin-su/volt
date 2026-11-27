@@ -3,12 +3,12 @@ use nix::pty::openpty;
 use nix::sys::termios::{tcgetattr, tcsetattr, SetArg};
 use nix::unistd::{close, dup2, execvp, fork, ForkResult};
 use std::ffi::CString;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::evidence::EvidenceVault;
 use crate::utils::crypto::sha256_bytes;
@@ -34,8 +34,33 @@ impl PtyRecorder {
         }
     }
 
-    /// Spawn a command inside a pseudo-terminal while capturing all I/O
+    /// Spawn a command inside a pseudo-terminal while capturing all stdin & stdout I/O.
     pub fn run_session(&self, command_args: &[String], vault: Arc<EvidenceVault>) -> Result<i32> {
+        self.run_session_with_hook(command_args, vault, |_| {})
+    }
+
+    /// Spawn a command inside a pseudo-terminal with a hook invoked right after fork
+    /// with the child PID (used e.g. to attach netns tcpdump to bwrap).
+    pub fn run_session_with_hook<F>(
+        &self,
+        command_args: &[String],
+        vault: Arc<EvidenceVault>,
+        on_spawn: F,
+    ) -> Result<i32>
+    where
+        F: FnOnce(u32),
+    {
+        if command_args.is_empty() {
+            bail!("No command provided to PTY recorder");
+        }
+
+        let prog = CString::new(command_args[0].as_str())
+            .context("Command executable contains interior NUL byte")?;
+        let c_args: Vec<CString> = command_args
+            .iter()
+            .map(|s| CString::new(s.as_str()).context("Command arg contains interior NUL byte"))
+            .collect::<Result<Vec<_>>>()?;
+
         // Query caller's terminal window size so child PTY has matching columns/rows
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
         let has_ws = unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
@@ -66,7 +91,6 @@ impl PtyRecorder {
 
         match unsafe { fork() } {
             Ok(ForkResult::Child) => {
-                // Child: attach slave PTY to stdin, stdout, stderr
                 close(master_fd.as_raw_fd()).ok();
 
                 unsafe {
@@ -74,44 +98,51 @@ impl PtyRecorder {
                     libc::ioctl(slave_fd.as_raw_fd(), libc::TIOCSCTTY as _, 0);
                 }
 
-                dup2(slave_fd.as_raw_fd(), 0).expect("dup2 0");
-                dup2(slave_fd.as_raw_fd(), 1).expect("dup2 1");
-                dup2(slave_fd.as_raw_fd(), 2).expect("dup2 2");
+                if dup2(slave_fd.as_raw_fd(), 0).is_err()
+                    || dup2(slave_fd.as_raw_fd(), 1).is_err()
+                    || dup2(slave_fd.as_raw_fd(), 2).is_err()
+                {
+                    std::process::exit(126);
+                }
                 close(slave_fd.as_raw_fd()).ok();
-
-                let prog = CString::new(command_args[0].clone()).unwrap();
-                let c_args: Vec<CString> = command_args
-                    .iter()
-                    .map(|s| CString::new(s.as_str()).unwrap())
-                    .collect();
 
                 let _ = execvp(&prog, &c_args);
                 std::process::exit(127);
             }
             Ok(ForkResult::Parent { child }) => {
-                // Parent: bridge user terminal and master PTY while recording
                 close(slave_fd.as_raw_fd()).ok();
 
+                // Notify caller of child PID immediately
+                on_spawn(child.as_raw() as u32);
+
                 let running = Arc::new(AtomicBool::new(true));
-                let mut log_out = OpenOptions::new()
+                let log_file = OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(&self.log_file)
                     .context("Failed to open terminal stream log")?;
+                let log_out = Arc::new(Mutex::new(log_file));
 
                 let master_raw = master_fd.as_raw_fd();
 
-                // Thread to copy stdin -> master PTY
+                // Thread: copy stdin -> master PTY AND record every stdin chunk
                 let r_clone = running.clone();
+                let in_log = log_out.clone();
+                let in_vault = vault.clone();
                 std::thread::spawn(move || {
                     let mut buf = [0u8; 1024];
                     let mut stdin_reader = io::stdin();
                     while r_clone.load(Ordering::Relaxed) {
-                        if let Ok(n) = stdin_reader.read(&mut buf) {
-                            if n == 0 {
-                                break;
+                        match stdin_reader.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let input_bytes = &buf[..n];
+                                let _ = unsafe {
+                                    libc::write(master_raw, input_bytes.as_ptr() as _, n)
+                                };
+                                record_chunk(&in_log, &in_vault, "stdin", input_bytes, false);
                             }
-                            let _ = unsafe { libc::write(master_raw, buf.as_ptr() as _, n) };
+                            Err(_) => break,
                         }
                     }
                 });
@@ -129,33 +160,20 @@ impl PtyRecorder {
                     let _ = stdout.write_all(chunk_bytes);
                     let _ = stdout.flush();
 
-                    // Record to JSONL stream
-                    let chunk_hash = sha256_bytes(chunk_bytes);
-                    let rec = TerminalChunk {
-                        timestamp: now_rfc3339(),
-                        direction: "stdout".to_string(),
-                        bytes_len: n as usize,
-                        data_hex: hex::encode(chunk_bytes),
-                        chunk_hash: chunk_hash.clone(),
-                    };
-
-                    if let Ok(line) = serde_json::to_string(&rec) {
-                        let _ = writeln!(log_out, "{}", line);
-                        let _ = log_out.flush();
-                    }
-
-                    // Periodic hash chain sample
-                    let _ = vault.record_event("PTY_OUTPUT", &chunk_hash);
+                    record_chunk(&log_out, &vault, "stdout", chunk_bytes, true);
                 }
 
                 running.store(false, Ordering::Relaxed);
 
-                // Restore original terminal settings
+                // Final fsync of terminal stream log
+                if let Ok(file) = log_out.lock() {
+                    let _ = file.sync_all();
+                }
+
                 if let Some(ref term) = orig_termios {
                     let _ = tcsetattr(&stdin, SetArg::TCSANOW, term);
                 }
 
-                // Wait for child process exit
                 let mut status = 0;
                 unsafe { libc::waitpid(child.as_raw(), &mut status, 0) };
                 let exit_code = if libc::WIFEXITED(status) {
@@ -174,4 +192,38 @@ impl PtyRecorder {
             }
         }
     }
+}
+
+fn record_chunk(
+    log_out: &Arc<Mutex<File>>,
+    vault: &Arc<EvidenceVault>,
+    direction: &str,
+    chunk_bytes: &[u8],
+    sync_disk: bool,
+) {
+    let chunk_hash = sha256_bytes(chunk_bytes);
+    let rec = TerminalChunk {
+        timestamp: now_rfc3339(),
+        direction: direction.to_string(),
+        bytes_len: chunk_bytes.len(),
+        data_hex: hex::encode(chunk_bytes),
+        chunk_hash: chunk_hash.clone(),
+    };
+
+    if let Ok(line) = serde_json::to_string(&rec) {
+        if let Ok(mut guard) = log_out.lock() {
+            let _ = writeln!(guard, "{}", line);
+            let _ = guard.flush();
+            if sync_disk {
+                let _ = guard.sync_data();
+            }
+        }
+    }
+
+    let event_type = if direction == "stdin" {
+        "PTY_INPUT"
+    } else {
+        "PTY_OUTPUT"
+    };
+    let _ = vault.record_event(event_type, &chunk_hash);
 }

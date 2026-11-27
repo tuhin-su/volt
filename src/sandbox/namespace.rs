@@ -273,6 +273,19 @@ impl SandboxLauncher {
         args.push(spoof.join("sys/class/dmi/id").to_string_lossy().to_string());
         args.push("/sys/class/dmi/id".to_string());
 
+        // Also spoof underlying /sys/devices/virtual/dmi/id target path
+        args.push("--dir".to_string());
+        args.push("/sys/devices".to_string());
+        args.push("--dir".to_string());
+        args.push("/sys/devices/virtual".to_string());
+        args.push("--dir".to_string());
+        args.push("/sys/devices/virtual/dmi".to_string());
+        args.push("--dir".to_string());
+        args.push("/sys/devices/virtual/dmi/id".to_string());
+        args.push("--ro-bind-try".to_string());
+        args.push(spoof.join("sys/class/dmi/id").to_string_lossy().to_string());
+        args.push("/sys/devices/virtual/dmi/id".to_string());
+
         // 7. Transparent application shims via /volt-shims
         args.push("--dir".to_string());
         args.push("/volt-shims".to_string());

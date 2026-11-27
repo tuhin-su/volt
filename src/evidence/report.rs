@@ -145,6 +145,24 @@ impl ReportGenerator {
             }
         }
 
+        // Optional: Behavioral Verdict & IOC Triage Summary
+        let triage_path = case
+            .reports_dir()
+            .join(format!("{}_triage.json", case.metadata.case_name));
+        if triage_path.exists() {
+            if let Ok(t_content) = fs::read_to_string(&triage_path) {
+                if let Ok(tr) = serde_json::from_str::<crate::evidence::TriageReport>(&t_content) {
+                    doc.push_str("## 3c. Automated Behavioral Verdict & IOC Triage\n\n");
+                    doc.push_str("| Assessment Metric | Result |\n");
+                    doc.push_str("|---|---|\n");
+                    doc.push_str(&format!("| **Verdict** | **{}** (Risk Score: **{}/100**) |\n", tr.verdict, tr.risk_score));
+                    doc.push_str(&format!("| **High-Entropy Packed Suspects** | {} |\n", tr.high_entropy_alerts));
+                    doc.push_str(&format!("| **YARA Signature Matches** | {} |\n", tr.yara_matches));
+                    doc.push_str(&format!("| **Network IOCs (IPs / Domains / URLs)** | {} IPs, {} Domains, {} URLs |\n\n", tr.extracted_ips.len(), tr.extracted_domains.len(), tr.extracted_urls.len()));
+                }
+            }
+        }
+
         // 4. Chronological Hash Chain Event Log
         doc.push_str("## 4. Chronological Event Timeline (Audit Log)\n\n");
         let chain_file = case.evidence_dir().join("chain.jsonl");

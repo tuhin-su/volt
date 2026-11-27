@@ -20,7 +20,10 @@ use volt::network::switch::{
     create_isolated_linux_bridge, default_switch_dir, interface_exists, spawn_detached_switch,
     stop_switch_daemon, switch_socket_path,
 };
-use volt::network::{FakeNetServer, ProxyConfig, ProxyManager, TcpdumpManager, VirtualSwitch};
+use volt::network::{
+    FakeNetServer, GatewayMode, ProxyConfig, ProxyManager, TcpdumpManager, VirtualSwitch,
+    VoltVmGateway,
+};
 use volt::recorder::PtyRecorder;
 use volt::sandbox::cgroups::ResourceLimits;
 use volt::sandbox::{seccomp, FilesystemDiff, Preflight, SandboxLauncher, SandboxMounts};
@@ -633,6 +636,7 @@ async fn handle_start(
     let pty_recorder = PtyRecorder::new(case.evidence_dir().join("terminal_stream_primary.jsonl"));
 
     let mut fakenet_server: Option<FakeNetServer> = None;
+    let mut vm_gateways: Vec<VoltVmGateway> = Vec::new();
     let mut seccomp_fd_guard = None;
 
     println!("⚡ VOLT Session Active");
@@ -837,15 +841,31 @@ async fn handle_start(
             )
             .with_proxy(&case.metadata.proxy);
 
-            // Spawn detached L2 virtual switches (`switch:<name>`) + FakeNet sink (`sink`) if requested
-            for spec in launcher.resolved_net_specs()? {
+            // Ensure vm/ dir exists for gateway/QMP sockets before spawning gateways
+            std::fs::create_dir_all(case.dir.join("vm"))?;
+            let ssh_p = launcher.options.ssh_port;
+
+            // Spawn detached L2 switches (`switch:<name>`), transparent KVM gateways (`proxy` / `sink`), + FakeNet
+            for (idx, spec) in launcher.resolved_net_specs()?.iter().enumerate() {
+                let net_id = format!("net{}", idx);
                 match spec {
                     VmNetSpec::Switch(sw_name) => {
-                        let sock = switch_socket_path(&sw_name)?;
+                        let sock = switch_socket_path(sw_name)?;
                         if !VirtualSwitch::is_active(&sock) {
                             let pcap = case.pcaps_dir().join(format!("switch_{}.pcap", sw_name));
-                            spawn_detached_switch(&sw_name, Some(&pcap))?;
+                            spawn_detached_switch(sw_name, Some(&pcap))?;
                         }
+                    }
+                    VmNetSpec::Proxy => {
+                        let gw_sock = launcher.gateway_socket_path(&net_id);
+                        let mut gw = VoltVmGateway::new(
+                            &case.dir,
+                            gw_sock,
+                            GatewayMode::TransparentProxy,
+                            if idx == 0 { ssh_p } else { None },
+                        );
+                        gw.start()?;
+                        vm_gateways.push(gw);
                     }
                     VmNetSpec::Sink => {
                         if fakenet_server.is_none() {
@@ -853,6 +873,15 @@ async fn handle_start(
                             fn_srv.start()?;
                             fakenet_server = Some(fn_srv);
                         }
+                        let gw_sock = launcher.gateway_socket_path(&net_id);
+                        let mut gw = VoltVmGateway::new(
+                            &case.dir,
+                            gw_sock,
+                            GatewayMode::FakeNetSink,
+                            if idx == 0 { ssh_p } else { None },
+                        );
+                        gw.start()?;
+                        vm_gateways.push(gw);
                     }
                     _ => {}
                 }
@@ -886,8 +915,11 @@ async fn handle_start(
         let _ = vault.record_file(&trace_path, "SYSCALL_TRACE");
     }
 
-    // 9. Shutdown FakeNet sink, proxy bridge, and capture daemons cleanly
+    // 9. Shutdown VM gateways, FakeNet sink, proxy bridge, and capture daemons cleanly
     //    (Note: detached L2 switches stay alive for peer VMs until `volt switch stop <name>`)
+    for mut gw in vm_gateways {
+        gw.stop();
+    }
     if let Some(mut fn_srv) = fakenet_server {
         fn_srv.stop();
     }
@@ -1158,15 +1190,21 @@ fn handle_triage(config: &VoltConfig, case_name: &str, yara: Option<&Path>) -> R
         let _ = vault.record_file(&out_path, "TRIAGE_REPORT");
     }
 
-    println!("🔬 VOLT Artifact & IOC Triage Complete");
+    println!("🔬 VOLT Artifact & Behavioral Triage Complete");
     println!("  Case:                {}", case_name);
+    println!("  Behavioral Verdict:  {} (Risk Score: {}/100)", report.verdict, report.risk_score);
     println!("  Dropped/Analyzed:    {} files", report.artifacts.len());
     println!("  High-Entropy Alerts: {}", report.high_entropy_alerts);
     println!("  YARA Signature Hits: {}", report.yara_matches);
     println!("  Extracted IPs:       {}", report.extracted_ips.len());
     println!("  Extracted URLs:      {}", report.extracted_urls.len());
     println!("  Extracted Domains:   {}", report.extracted_domains.len());
+    println!("  Executed Binaries:   {}", report.executed_commands.len());
     println!("  Output JSON:         {}", out_path.display());
+
+    for f in &report.behavioral_findings {
+        println!("  • Finding: {}", f);
+    }
 
     for a in &report.artifacts {
         if a.packed_or_encrypted_suspect {
@@ -1241,7 +1279,8 @@ fn handle_seal(
     let manifest = vault.seal(&mut case)?;
     let report_path = ReportGenerator::save_report(&case, &manifest)?;
 
-    if encrypt || case.metadata.encrypted {
+    let encrypted = encrypt || case.metadata.encrypted;
+    if encrypted {
         let pass = std::env::var("VOLT_PASSPHRASE").ok();
         let rec = gpg_key.as_deref().or(case.metadata.gpg_recipient.as_deref());
         let count = crypto_ext::encrypt_case_at_rest(&case.dir, rec, pass.as_deref())?;
@@ -1255,8 +1294,14 @@ fn handle_seal(
     println!("  Total Artifacts: {}", manifest.total_artifacts);
     println!("  Total Size:      {} bytes", manifest.total_bytes);
     println!("  Root Tip Hash:   {}", manifest.chain_tip_hash);
-    println!("  Manifest File:   {}/evidence_manifest.json", case.dir.display());
-    println!("  Audit Report:    {}", report_path.display());
+    if encrypted {
+        println!("  Manifest File:   {}/evidence_manifest.json.gpg", case.dir.display());
+        println!("  Audit Report:    {}.gpg", report_path.display());
+        println!("  Verify Later:    volt verify {} --decrypt", case.dir.display());
+    } else {
+        println!("  Manifest File:   {}/evidence_manifest.json", case.dir.display());
+        println!("  Audit Report:    {}", report_path.display());
+    }
 
     Ok(())
 }
@@ -1354,10 +1399,48 @@ fn handle_report(
 }
 
 fn handle_verify(config: &VoltConfig, target: &Path, decrypt: bool) -> Result<()> {
-    let orig_dir = if case_exists_at(target) || target.join("evidence").exists() {
+    let mut temp_extracted: Option<PathBuf> = None;
+    let orig_dir = if target.is_file() {
+        let lower = target.to_string_lossy().to_lowercase();
+        if lower.ends_with(".volt") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+            let ext_dir = std::env::temp_dir().join(format!(
+                "volt-bundle-verify-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&ext_dir)?;
+            let st = std::process::Command::new("tar")
+                .arg("-xzf")
+                .arg(target)
+                .arg("-C")
+                .arg(&ext_dir)
+                .status()?;
+            if !st.success() {
+                let _ = std::fs::remove_dir_all(&ext_dir);
+                bail!("Failed to extract archive bundle {:?}", target);
+            }
+            temp_extracted = Some(ext_dir.clone());
+            // Locate extracted case directory (root or first child directory containing case.json / case.json.gpg)
+            if case_exists_at(&ext_dir) || ext_dir.join("evidence").exists() {
+                ext_dir
+            } else {
+                let mut found = None;
+                if let Ok(entries) = std::fs::read_dir(&ext_dir) {
+                    for e in entries.flatten() {
+                        let p = e.path();
+                        if p.is_dir() && (case_exists_at(&p) || p.join("evidence").exists()) {
+                            found = Some(p);
+                            break;
+                        }
+                    }
+                }
+                found.ok_or_else(|| anyhow::anyhow!("No VOLT case directory found inside bundle {:?}", target))?
+            }
+        } else {
+            target.parent().unwrap_or(Path::new(".")).to_path_buf()
+        }
+    } else if case_exists_at(target) || target.join("evidence").exists() {
         target.to_path_buf()
-    } else if target.is_file() {
-        target.parent().unwrap_or(Path::new(".")).to_path_buf()
     } else {
         let name = target.to_string_lossy();
         find_case_dir(config, &name)
@@ -1419,6 +1502,9 @@ fn handle_verify(config: &VoltConfig, target: &Path, decrypt: bool) -> Result<()
 
     if let Some(td) = temp_decrypted {
         let _ = crypto_ext::shred_directory(&td);
+    }
+    if let Some(te) = temp_extracted {
+        let _ = crypto_ext::shred_directory(&te);
     }
     res
 }

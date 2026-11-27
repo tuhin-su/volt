@@ -26,27 +26,25 @@ pub struct HashChain {
 
 impl HashChain {
     pub fn open_or_init<P: AsRef<Path>>(file_path: P, genesis_seed: &str) -> Result<Self> {
+        use std::os::unix::io::AsRawFd;
         let path = file_path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
-        let mut last_block = None;
-
-        if path.exists() {
-            let file = File::open(&path)?;
-            let reader = BufReader::new(file);
-            for line in reader.lines() {
-                let line_str = line?;
-                if line_str.trim().is_empty() {
-                    continue;
-                }
-                let block: ChainBlock = serde_json::from_str(&line_str)?;
-                last_block = Some(block);
-            }
+        let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        unsafe {
+            libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX);
         }
 
-        // If file was empty or didn't exist, create Genesis Block 0
+        let mut last_block = read_last_block(&path)?;
+
+        // If file was empty or didn't exist, create Genesis Block 0 under lock
         if last_block.is_none() {
             let timestamp = now_rfc3339();
             let genesis_hash = sha256_bytes(genesis_seed.as_bytes());
@@ -68,6 +66,10 @@ impl HashChain {
             writeln!(file, "{}", json)?;
             file.sync_all()?;
             last_block = Some(genesis);
+        }
+
+        unsafe {
+            libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
         }
 
         Ok(Self {

@@ -45,15 +45,19 @@ impl TcpdumpManager {
         std::fs::create_dir_all(&self.pcaps_dir)?;
 
         let child = if let Some(pid) = self.sandbox_pid {
-            // Capture INSIDE the sandbox network namespace
+            // Capture INSIDE the sandbox network namespace (include --userns when rootless)
             let netns = format!("/proc/{}/ns/net", pid);
+            let userns = format!("/proc/{}/ns/user", pid);
             tracing::info!(
                 "tcpdump: entering sandbox netns via {} (sandbox PID {})",
                 netns,
                 pid
             );
-            Command::new("nsenter")
-                .arg(format!("--net={}", netns))
+            let mut cmd = Command::new("nsenter");
+            if !nix::unistd::geteuid().is_root() && Path::new(&userns).exists() {
+                cmd.arg(format!("--user={}", userns));
+            }
+            cmd.arg(format!("--net={}", netns))
                 .arg("--")
                 .arg("tcpdump")
                 .arg("-i")

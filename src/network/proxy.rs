@@ -311,13 +311,98 @@ async fn handle_client(
                 }
             }
         } else if first[0] == 0x05 {
-            log_proxy_connection(conn_log, "socks5_passthrough", upstream_host, upstream_port);
+            // Transparent SOCKS5 passthrough while still parsing destination host/port for proxy_connections.jsonl
+            return handle_socks5_passthrough_logged(
+                client,
+                upstream,
+                conn_log,
+                upstream_host,
+                upstream_port,
+            )
+            .await;
         }
 
         upstream.write_all(&head).await?;
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
         Ok(())
     }
+}
+
+/// Relay SOCKS5 handshake transparently to a no-auth upstream SOCKS5 server (e.g. Tor),
+/// inspecting the CONNECT target domain/IP along the way so `proxy_connections.jsonl`
+/// records real destinations instead of `127.0.0.1:9050`.
+async fn handle_socks5_passthrough_logged(
+    mut client: tokio::net::UnixStream,
+    mut upstream: TcpStream,
+    conn_log: Option<&Path>,
+    upstream_host: &str,
+    upstream_port: u16,
+) -> Result<()> {
+    let nmethods = read_byte(&mut client).await? as usize;
+    let mut methods = vec![0u8; nmethods];
+    client.read_exact(&mut methods).await?;
+
+    let mut greeting = Vec::with_capacity(2 + nmethods);
+    greeting.push(0x05);
+    greeting.push(nmethods as u8);
+    greeting.extend_from_slice(&methods);
+    upstream.write_all(&greeting).await?;
+
+    let mut method_rep = [0u8; 2];
+    upstream.read_exact(&mut method_rep).await?;
+    client.write_all(&method_rep).await?;
+
+    if method_rep[0] == 0x05 && method_rep[1] == 0x00 {
+        // Intercept only header + address bytes to log destination, then forward raw bytes untouched
+        let mut req_hdr = [0u8; 4];
+        client.read_exact(&mut req_hdr).await?;
+        let atyp = req_hdr[3];
+        let mut raw_addr = Vec::with_capacity(64);
+        let host = match atyp {
+            0x01 => {
+                let mut a = [0u8; 4];
+                client.read_exact(&mut a).await?;
+                raw_addr.extend_from_slice(&a);
+                format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3])
+            }
+            0x03 => {
+                let len = read_byte(&mut client).await?;
+                let mut name = vec![0u8; len as usize];
+                client.read_exact(&mut name).await?;
+                raw_addr.push(len);
+                raw_addr.extend_from_slice(&name);
+                String::from_utf8_lossy(&name).to_string()
+            }
+            0x04 => {
+                let mut a = [0u8; 16];
+                client.read_exact(&mut a).await?;
+                raw_addr.extend_from_slice(&a);
+                let segs: Vec<String> = a.chunks(2).map(|c| format!("{:02x}{:02x}", c[0], c[1])).collect();
+                format!("[{}]", segs.join(":"))
+            }
+            _ => {
+                log_proxy_connection(conn_log, "socks5h", upstream_host, upstream_port);
+                upstream.write_all(&req_hdr).await?;
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+                return Ok(());
+            }
+        };
+        let mut port_buf = [0u8; 2];
+        client.read_exact(&mut port_buf).await?;
+        let port = u16::from_be_bytes(port_buf);
+        log_proxy_connection(conn_log, "socks5h", &host, port);
+
+        let mut full_req = Vec::with_capacity(6 + raw_addr.len());
+        full_req.extend_from_slice(&req_hdr);
+        full_req.extend_from_slice(&raw_addr);
+        full_req.extend_from_slice(&port_buf);
+        upstream.write_all(&full_req).await?;
+    } else {
+        log_proxy_connection(conn_log, "socks5_auth_passthrough", upstream_host, upstream_port);
+    }
+
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
+    Ok(())
 }
 
 fn log_proxy_connection(log_path: Option<&Path>, protocol: &str, target_host: &str, target_port: u16) {

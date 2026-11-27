@@ -630,7 +630,7 @@ fn test_kvm_net_specs_smbios_qmp_filterdump() {
     assert!(joined.contains("stream,id=net0,addr.type=unix"));
     assert!(joined.contains("bridge,id=net1,br=br0"));
     assert!(joined.contains("tap,id=net2,ifname=tap2"));
-    assert!(joined.contains("user,id=net3,restrict=on"));
+    assert!(joined.contains("gw_net3.sock"));
     assert!(joined.contains("filter-dump,id=voltcap0"));
     assert!(joined.contains("qmp.sock,server,nowait"));
 }
@@ -723,7 +723,7 @@ fn test_preflight_backend_awareness_and_kvm_stealth() {
     assert!(qstr.contains("-smbios type=2,manufacturer="));
     assert!(qstr.contains("-smbios type=3,manufacturer="));
     assert!(qstr.contains("mount_tag=volt_transfer"));
-    assert!(qstr.contains("guestfwd=tcp:10.0.2.250:80"));
+    assert!(qstr.contains("gw_net0.sock"));
 
     // Podman overrides entrypoint cleanly
     let plauncher = PodmanLauncher::new(

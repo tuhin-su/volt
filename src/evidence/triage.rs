@@ -2,7 +2,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -26,6 +26,10 @@ pub struct TriagedArtifact {
 pub struct TriageReport {
     pub case_name: String,
     pub generated_at: String,
+    pub risk_score: u8,
+    pub verdict: String, // "BENIGN" | "SUSPICIOUS" | "MALICIOUS"
+    pub behavioral_findings: Vec<String>,
+    pub executed_commands: Vec<String>,
     pub artifacts: Vec<TriagedArtifact>,
     pub extracted_ips: Vec<String>,
     pub extracted_urls: Vec<String>,
@@ -35,14 +39,16 @@ pub struct TriageReport {
 }
 
 impl TriageReport {
-    /// Analyze dropped files in `overlay/upper` + `transfer/` + `evidence/memdump_*.elf`,
-    /// run optional YARA CLI / built-in YARA-lite signatures, and extract IPs/URLs/domains
-    /// across terminal streams, `proxy_connections.jsonl`, `fakenet_requests.jsonl`, and PCAPs.
+    /// Full case triage: static binary entropy/magic, YARA signatures, ELF64 RAM core
+    /// `PT_LOAD` IOC/YARA scan (+ optional `volatility3`), `strace` syscall summary,
+    /// FakeNet/Proxy IOC extraction, and automated behavioral verdict scoring.
     pub fn analyze_case_with_yara(case: &Case, yara_rules: Option<&Path>) -> Result<Self> {
         let mut artifacts = Vec::new();
         let mut ips = BTreeSet::new();
         let mut urls = BTreeSet::new();
         let mut domains = BTreeSet::new();
+        let mut findings = BTreeSet::new();
+        let mut executed = BTreeSet::new();
 
         for (label, dir) in &[
             ("/root", case.overlay_upper_dir()),
@@ -63,10 +69,13 @@ impl TriageReport {
                             if let Ok(text) = fs::read_to_string(&p) {
                                 for line in text.lines() {
                                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                                        if v.get("direction").and_then(|d| d.as_str()) == Some("stdin_redacted") {
+                                        if v.get("direction").and_then(|d| d.as_str())
+                                            == Some("stdin_redacted")
+                                        {
                                             continue;
                                         }
-                                        if let Some(hx) = v.get("data_hex").and_then(|d| d.as_str()) {
+                                        if let Some(hx) = v.get("data_hex").and_then(|d| d.as_str())
+                                        {
                                             if let Ok(raw) = hex::decode(hx) {
                                                 let decoded = String::from_utf8_lossy(&raw);
                                                 extract_iocs_from_text(&decoded, &mut ips, &mut urls);
@@ -79,7 +88,9 @@ impl TriageReport {
                             if let Ok(text) = fs::read_to_string(&p) {
                                 for line in text.lines() {
                                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                                        if let Some(host) = v.get("target_host").and_then(|d| d.as_str()) {
+                                        if let Some(host) =
+                                            v.get("target_host").and_then(|d| d.as_str())
+                                        {
                                             if host.parse::<std::net::Ipv4Addr>().is_ok() {
                                                 ips.insert(host.to_string());
                                             } else if !host.is_empty() {
@@ -88,15 +99,42 @@ impl TriageReport {
                                         }
                                     }
                                 }
+                                if !text.trim().is_empty() {
+                                    findings.insert("network:outbound_proxy_or_dns_activity".to_string());
+                                }
                             }
                         } else if name == "fakenet_requests.jsonl" {
                             if let Ok(text) = fs::read_to_string(&p) {
                                 extract_iocs_from_text(&text, &mut ips, &mut urls);
+                                if text.contains("HTTPS_TLS") {
+                                    findings.insert("network:c2_https_beacon_captured".to_string());
+                                    for line in text.lines() {
+                                        if line.contains("SNI=") {
+                                            if let Some(sni_part) = line.split("SNI=").nth(1) {
+                                                let sni = sni_part
+                                                    .split_whitespace()
+                                                    .next()
+                                                    .unwrap_or("-");
+                                                if sni != "-" && !sni.is_empty() {
+                                                    domains.insert(sni.to_string());
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if !text.trim().is_empty() {
+                                    findings.insert("network:fakenet_beacon_captured".to_string());
+                                }
                             }
                         } else if name.starts_with("memdump_") && name.ends_with(".elf") {
                             let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
                             let sha = sha256_file(&p).unwrap_or_default();
-                            let hits = scan_file_yara(&p, yara_rules);
+                            let hits = analyze_elf_ram_dump(
+                                &p,
+                                yara_rules,
+                                &mut ips,
+                                &mut urls,
+                                &mut findings,
+                            );
                             artifacts.push(TriagedArtifact {
                                 path: format!("evidence/{}", name),
                                 size_bytes: size,
@@ -110,6 +148,12 @@ impl TriageReport {
                     }
                 }
             }
+        }
+
+        // Analyze optional strace syscall log (`logs/syscalls.trace`)
+        let trace_file = case.dir.join("logs/syscalls.trace");
+        if trace_file.exists() {
+            analyze_syscall_trace(&trace_file, &mut executed, &mut ips, &mut findings);
         }
 
         let pcaps_dir = case.pcaps_dir();
@@ -131,11 +175,55 @@ impl TriageReport {
             .iter()
             .filter(|a| a.packed_or_encrypted_suspect)
             .count();
-        let yara_matches = artifacts.iter().map(|a| a.yara_hits.len()).sum();
+        let yara_matches: usize = artifacts.iter().map(|a| a.yara_hits.len()).sum();
+
+        for a in &artifacts {
+            if a.packed_or_encrypted_suspect {
+                findings.insert(format!("binary:high_entropy_packed ({})", a.path));
+            }
+            if a.file_type == "ELF binary" || a.file_type == "PE/MZ Windows executable" {
+                findings.insert(format!("binary:executable_dropped ({})", a.path));
+            }
+            for hit in &a.yara_hits {
+                findings.insert(format!("signature:{}", hit));
+            }
+        }
+
+        // Compute deterministic risk score (0..=100)
+        let mut score: u32 = 0;
+        score += (high_entropy_alerts as u32) * 20;
+        score += (yara_matches as u32) * 30;
+        if findings.iter().any(|f| f.contains("syscall:memfd_exec")) {
+            score += 30;
+        }
+        if findings.iter().any(|f| f.contains("syscall:ptrace")) {
+            score += 15;
+        }
+        if findings.iter().any(|f| f.contains("network:c2_https_beacon_captured")) {
+            score += 25;
+        } else if findings.iter().any(|f| f.contains("network:fakenet_beacon_captured")) {
+            score += 15;
+        }
+        if !urls.is_empty() || !ips.is_empty() {
+            score += 10;
+        }
+        let risk_score = score.min(100) as u8;
+        let verdict = if risk_score >= 60 {
+            "MALICIOUS"
+        } else if risk_score >= 25 {
+            "SUSPICIOUS"
+        } else {
+            "BENIGN"
+        }
+        .to_string();
 
         Ok(Self {
             case_name: case.metadata.case_name.clone(),
             generated_at: now_rfc3339(),
+            risk_score,
+            verdict,
+            behavioral_findings: findings.into_iter().collect(),
+            executed_commands: executed.into_iter().collect(),
             artifacts,
             extracted_ips: ips.into_iter().collect(),
             extracted_urls: urls.into_iter().collect(),
@@ -156,6 +244,118 @@ impl TriageReport {
         let json = serde_json::to_string_pretty(self)?;
         fs::write(&out_path, json)?;
         Ok(out_path)
+    }
+}
+
+/// Pure-Rust ELF64 `PT_LOAD` RAM segment scanner (+ optional `volatility3` CLI invocation).
+fn analyze_elf_ram_dump(
+    path: &Path,
+    yara_rules: Option<&Path>,
+    ips: &mut BTreeSet<String>,
+    urls: &mut BTreeSet<String>,
+    findings: &mut BTreeSet<String>,
+) -> Vec<String> {
+    let mut hits = Vec::new();
+    if let Some(rules) = yara_rules {
+        hits.extend(run_yara_cli(path, rules));
+    }
+
+    // Optional volatility3 plugin execution if installed on host
+    if let Ok(out) = Command::new("volatility3")
+        .args(["-q", "-f"])
+        .arg(path)
+        .arg("linux.pslist")
+        .output()
+    {
+        if out.status.success() {
+            findings.insert("memory:volatility3_linux_pslist_succeeded".to_string());
+        }
+    }
+
+    // Parse ELF64 program headers (PT_LOAD = 1) to inspect loaded RAM without loading huge core all at once
+    if let Ok(mut f) = File::open(path) {
+        let mut ehdr = [0u8; 64];
+        if f.read_exact(&mut ehdr).is_ok() && ehdr.starts_with(b"\x7fELF") && ehdr[4] == 2 {
+            let e_phoff = u64::from_le_bytes(ehdr[32..40].try_into().unwrap_or([0; 8]));
+            let e_phentsize = u16::from_le_bytes(ehdr[54..56].try_into().unwrap_or([0; 2])) as u64;
+            let e_phnum = u16::from_le_bytes(ehdr[56..58].try_into().unwrap_or([0; 2])) as u64;
+
+            for i in 0..e_phnum.min(64) {
+                let off = e_phoff + i * e_phentsize;
+                if f.seek(SeekFrom::Start(off)).is_err() {
+                    break;
+                }
+                let mut phdr = [0u8; 56];
+                if f.read_exact(&mut phdr).is_err() {
+                    break;
+                }
+                let p_type = u32::from_le_bytes(phdr[0..4].try_into().unwrap_or([0; 4]));
+                if p_type == 1 {
+                    let p_offset = u64::from_le_bytes(phdr[8..16].try_into().unwrap_or([0; 8]));
+                    let p_filesz = u64::from_le_bytes(phdr[32..40].try_into().unwrap_or([0; 8]));
+                    let read_len = (p_filesz as usize).min(16 * 1024 * 1024);
+                    if read_len > 0 && f.seek(SeekFrom::Start(p_offset)).is_ok() {
+                        let mut seg = vec![0u8; read_len];
+                        if let Ok(n) = f.read(&mut seg) {
+                            seg.truncate(n);
+                            hits.extend(scan_bytes_builtin_signatures(&seg));
+                            let ascii = extract_ascii_strings(&seg, 8);
+                            extract_iocs_from_text(&ascii, ips, urls);
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut buf = vec![0u8; 4 * 1024 * 1024];
+            let _ = f.seek(SeekFrom::Start(0));
+            if let Ok(n) = f.read(&mut buf) {
+                buf.truncate(n);
+                hits.extend(scan_bytes_builtin_signatures(&buf));
+            }
+        }
+    }
+
+    hits.sort();
+    hits.dedup();
+    hits
+}
+
+/// Extract process launches (`execve`), network connects (`connect`), fileless `memfd_create`,
+/// and `ptrace` anti-debug indicators from `logs/syscalls.trace`.
+pub fn analyze_syscall_trace(
+    trace_path: &Path,
+    executed: &mut BTreeSet<String>,
+    ips: &mut BTreeSet<String>,
+    findings: &mut BTreeSet<String>,
+) {
+    let Ok(content) = fs::read_to_string(trace_path) else {
+        return;
+    };
+    for line in content.lines() {
+        if line.contains("execve(") {
+            if let Some(start) = line.find("execve(\"") {
+                let rest = &line[start + 8..];
+                if let Some(end) = rest.find('"') {
+                    executed.insert(rest[..end].to_string());
+                }
+            }
+        } else if line.contains("memfd_create(") {
+            findings.insert("syscall:memfd_exec_or_anonymous_file".to_string());
+        } else if line.contains("ptrace(") {
+            findings.insert("syscall:ptrace_attempted".to_string());
+        } else if line.contains("connect(") && line.contains("sin_addr=inet_addr(\"") {
+            if let Some(s) = line.split("sin_addr=inet_addr(\"").nth(1) {
+                if let Some(end) = s.find('"') {
+                    let ip_str = &s[..end];
+                    if let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() {
+                        if !ip.is_loopback() && !ip.is_unspecified() {
+                            ips.insert(ip_str.to_string());
+                            findings.insert(format!("syscall:outbound_connect ({})", ip_str));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -217,21 +417,6 @@ fn scan_payload_dir(
     Ok(())
 }
 
-fn scan_file_yara(path: &Path, yara_rules: Option<&Path>) -> Vec<String> {
-    let mut hits = Vec::new();
-    if let Some(rules) = yara_rules {
-        hits.extend(run_yara_cli(path, rules));
-    }
-    if let Ok(mut f) = File::open(path) {
-        let mut buf = vec![0u8; 4 * 1024 * 1024];
-        if let Ok(n) = f.read(&mut buf) {
-            buf.truncate(n);
-            hits.extend(scan_bytes_builtin_signatures(&buf));
-        }
-    }
-    hits
-}
-
 fn run_yara_cli(target: &Path, rules: &Path) -> Vec<String> {
     if !rules.exists() {
         return Vec::new();
@@ -277,7 +462,10 @@ pub fn classify_magic(bytes: &[u8]) -> String {
         "GZIP/Archive".to_string()
     } else if bytes.starts_with(b"\xfd7zXZ\x00") {
         "XZ".to_string()
-    } else if bytes.iter().all(|&b| b == b'\n' || b == b'\r' || b == b'\t' || (0x20..=0x7e).contains(&b)) {
+    } else if bytes
+        .iter()
+        .all(|&b| b == b'\n' || b == b'\r' || b == b'\t' || (0x20..=0x7e).contains(&b))
+    {
         "ASCII text".to_string()
     } else {
         "Binary data".to_string()
@@ -324,7 +512,9 @@ fn extract_ascii_strings(bytes: &[u8], min_len: usize) -> String {
 }
 
 pub fn extract_iocs_from_text(text: &str, ips: &mut BTreeSet<String>, urls: &mut BTreeSet<String>) {
-    for token in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';')) {
+    for token in text.split(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';')
+    }) {
         let tok = token.trim_end_matches('.');
         if tok.starts_with("http://") || tok.starts_with("https://") {
             if tok.len() > 10 {

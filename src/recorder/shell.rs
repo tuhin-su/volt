@@ -274,14 +274,46 @@ impl PtyRecorder {
     }
 }
 
+fn strip_ansi_sequences(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ch.is_ascii_alphabetic() || ch == '~' || ch == '@' {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn looks_like_password_prompt(text: &str) -> bool {
-    let lower = text.trim_end().to_ascii_lowercase();
+    let clean = strip_ansi_sequences(text);
+    let lower = clean.trim_end().to_ascii_lowercase();
     lower.ends_with("password:")
         || lower.ends_with("passphrase:")
         || lower.ends_with("enter passphrase:")
         || lower.ends_with("pin:")
         || lower.ends_with("token:")
         || lower.contains("[sudo] password")
+}
+
+fn trim_to_char_boundary(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut cut = s.len() - max_bytes;
+    while cut < s.len() && !s.is_char_boundary(cut) {
+        cut += 1;
+    }
+    s.drain(..cut);
 }
 
 fn record_chunk(
@@ -299,10 +331,7 @@ fn record_chunk(
         if direction == "stdout" {
             let lossy = String::from_utf8_lossy(chunk_bytes);
             st.recent_stdout.push_str(&lossy);
-            if st.recent_stdout.len() > 256 {
-                let drop_len = st.recent_stdout.len() - 256;
-                st.recent_stdout.drain(..drop_len);
-            }
+            trim_to_char_boundary(&mut st.recent_stdout, 256);
             st.redact_stdin = looks_like_password_prompt(&st.recent_stdout);
         } else if direction == "stdin" && st.redact_stdin {
             is_redacted = true;

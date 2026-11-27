@@ -293,6 +293,10 @@ impl KvmLauncher {
         self.case_dir.join("transfer")
     }
 
+    pub fn gateway_socket_path(&self, net_id: &str) -> PathBuf {
+        self.case_dir.join(format!("vm/gw_{}.sock", net_id))
+    }
+
     pub fn guestfwd_script_path(&self) -> PathBuf {
         self.case_dir.join("vm/volt_guestfwd.py")
     }
@@ -530,39 +534,17 @@ impl KvmLauncher {
                         args.push("-netdev".to_string());
                         args.push(netdev);
                     }
-                    VmNetSpec::Proxy => {
-                        // Hypervisor-enforced isolation: restrict=on blocks guest from touching host LAN/internet
-                        let mut netdev = format!("user,id={},restrict=on", net_id);
-                        if let Some(proxy_cfg) = ProxyConfig::parse(&self.proxy).ok().flatten() {
-                            netdev.push_str(&format!(
-                                ",guestfwd=tcp:10.0.2.250:{}-cmd:{}",
-                                proxy_cfg.local_port(),
-                                self.guestfwd_script_path().display()
-                            ));
-                        }
-                        if idx == 0 {
-                            if let Some(ssh_p) = self.options.ssh_port {
-                                netdev.push_str(&format!(",hostfwd=tcp:127.0.0.1:{}-:22", ssh_p));
-                            }
-                        }
+                    VmNetSpec::Proxy | VmNetSpec::Sink => {
+                        // Hypervisor-isolated transparent L2/L3 gateway over QEMU stream socket:
+                        // Guest receives DHCP (10.0.2.15), ARP, UDP 53 DNS, and EVERY TCP SYN (to any IP)
+                        // is transparently routed to ProxyManager (Proxy) or TLS/HTTP FakeNet (Sink).
+                        let gw_sock = self.gateway_socket_path(&net_id);
                         args.push("-netdev".to_string());
-                        args.push(netdev);
-                    }
-                    VmNetSpec::Sink => {
-                        // INetSim-style offline FakeNet sink: redirect common C2 ports -> fakenet.sock
-                        let fakenet_sock = self.case_dir.join("proxy/fakenet.sock");
-                        let fwd = self.guestfwd_script_path();
-                        let mut netdev = format!("user,id={},restrict=on", net_id);
-                        for port in &[53u16, 80, 443, 8080, 21, 25] {
-                            netdev.push_str(&format!(
-                                ",guestfwd=tcp:10.0.2.250:{}-cmd:{} {}",
-                                port,
-                                fwd.display(),
-                                fakenet_sock.display()
-                            ));
-                        }
-                        args.push("-netdev".to_string());
-                        args.push(netdev);
+                        args.push(format!(
+                            "stream,id={},addr.type=unix,addr.path={}",
+                            net_id,
+                            gw_sock.display()
+                        ));
                     }
                     VmNetSpec::Switch(name) => {
                         let sock = switch_socket_path(name)?;

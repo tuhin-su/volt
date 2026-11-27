@@ -253,6 +253,10 @@ fn parse_podman_loaded_image(stdout: &str) -> Option<String> {
     None
 }
 
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 pub fn sanitize_tag(name: &str) -> String {
     let cleaned: String = name
         .to_lowercase()
@@ -455,15 +459,17 @@ impl PodmanLauncher {
     pub fn build_join_args(case_name: &str, cmd: Option<&str>) -> Vec<String> {
         let cname = container_name_for_case(case_name);
         let mut args = vec!["podman".to_string(), "exec".to_string(), "-it".to_string(), cname];
-        if let Some(c) = cmd {
-            args.push("/bin/sh".to_string());
-            args.push("-c".to_string());
-            args.push(c.to_string());
+        let wrapper_script = if let Some(c) = cmd {
+            format!(
+                "for so in /tmp/volt_tproxy_*.so; do [ -f \"$so\" ] && export LD_PRELOAD=\"$so${{LD_PRELOAD:+:$LD_PRELOAD}}\"; done; exec /bin/sh -c {}",
+                shell_single_quote(c)
+            )
         } else {
-            args.push("/bin/sh".to_string());
-            args.push("-c".to_string());
-            args.push("if [ -x /bin/bash ]; then exec /bin/bash -i; else exec /bin/sh -i; fi".to_string());
-        }
+            "for so in /tmp/volt_tproxy_*.so; do [ -f \"$so\" ] && export LD_PRELOAD=\"$so${LD_PRELOAD:+:$LD_PRELOAD}\"; done; if [ -x /bin/bash ]; then exec /bin/bash -i; else exec /bin/sh -i; fi".to_string()
+        };
+        args.push("/bin/sh".to_string());
+        args.push("-c".to_string());
+        args.push(wrapper_script);
         args
     }
 

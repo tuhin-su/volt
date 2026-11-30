@@ -206,6 +206,9 @@ async fn main() -> Result<()> {
             vm_display,
             snapshot,
             trace,
+            mcp,
+            mcp_port,
+            mcp_token,
         } => {
             let case_name = resolve_case(case, case_pos)?;
             handle_start(
@@ -224,6 +227,9 @@ async fn main() -> Result<()> {
                 snapshot,
                 trace,
                 None,
+                mcp,
+                mcp_port,
+                mcp_token,
             )
             .await?;
         }
@@ -394,6 +400,11 @@ async fn main() -> Result<()> {
         Commands::Tui => {
             volt::tui::run_tui(&config, explicit_config.as_deref())?;
         }
+        Commands::McpBridge { case, case_pos } => {
+            let case_name = resolve_case(case, case_pos)?;
+            let case_dir = find_case_dir(&config, &case_name);
+            volt::mcp::run_stdio_bridge(&case_dir)?;
+        }
     }
 
     Ok(())
@@ -557,6 +568,9 @@ async fn handle_start(
     snapshot_override: bool,
     trace_syscalls: bool,
     user_command: Option<&str>,
+    mcp_mode: bool,
+    mcp_port: Option<u16>,
+    mcp_token: Option<String>,
 ) -> Result<()> {
     let case_dir = find_case_dir(config, case_name);
     let mut case = Case::open(&case_dir)?;
@@ -699,7 +713,11 @@ async fn handle_start(
     println!("  Identity:     {} ({})", profile.name, profile.hostname);
     println!("  Recording:    Terminal I/O + PCAP + Screenshots + File Diff + Hash Chain");
     println!("  Multi-Term:   volt join --case {}", case_name);
-    println!("  Exit:         Type 'exit' or power off to close session\n");
+    if mcp_mode {
+        println!("  Mode Flags:   MCP SERVER (AI strict in-box execution; read-only observer here)\n");
+    } else {
+        println!("  Exit:         Type 'exit' or power off to close session\n");
+    }
 
     let exit_code = match backend_kind {
         BackendKind::Sandbox => {
@@ -712,80 +730,160 @@ async fn handle_start(
                 limits.timeout_secs = Some(t);
             }
 
-            let seccomp_fd = seccomp::create_seccomp_fd().ok().flatten();
-            let launcher = SandboxLauncher::new(&case.dir, profile)
-                .with_proxy(&case.metadata.proxy)
-                .with_headless(headless)
-                .with_ephemeral(ephemeral);
-            let bwrap_args = launcher.build_bwrap_args_with_seccomp(
-                &mounts,
-                user_command,
-                seccomp_fd.as_ref().map(|f| f.as_raw_fd()),
-            );
-            seccomp_fd_guard = seccomp_fd;
+            if mcp_mode {
+                let keepalive_cmd = "trap 'exit 0' TERM INT; while :; do sleep 1; done";
+                let seccomp_fd = seccomp::create_seccomp_fd().ok().flatten();
+                let launcher = SandboxLauncher::new(&case.dir, profile.clone())
+                    .with_proxy(&case.metadata.proxy)
+                    .with_headless(headless)
+                    .with_ephemeral(ephemeral);
+                let bwrap_args = launcher.build_bwrap_args_with_seccomp(
+                    &mounts,
+                    Some(keepalive_cmd),
+                    seccomp_fd.as_ref().map(|f| f.as_raw_fd()),
+                );
+                let mut child = std::process::Command::new("bwrap")
+                    .args(&bwrap_args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .map_err(|e| anyhow::anyhow!("Failed to launch bwrap MCP sandbox: {}", e))?;
+                std::thread::sleep(std::time::Duration::from_millis(180));
+                if let Ok(Some(st)) = child.try_wait() {
+                    let mut err_buf = String::new();
+                    if let Some(mut er) = child.stderr.take() {
+                        use std::io::Read;
+                        let _ = er.read_to_string(&mut err_buf);
+                    }
+                    bail!(
+                        "Aborted '--mcp': Sandbox 'bwrap' exited immediately ({:?}): {} (AI cannot run outside sandbox; try '--backend kvm' or '--backend podman')",
+                        st.code(),
+                        err_buf.trim()
+                    );
+                }
+                let child_pid = child.id();
+                session_info.container_pid = Some(child_pid);
+                let _ = session_info.save(&session_file_path);
 
-            let mut raw_cmd = Vec::new();
-            if trace_syscalls {
-                let trace_out = case.dir.join("logs/syscalls.trace");
-                let _ = std::fs::create_dir_all(case.dir.join("logs"));
-                raw_cmd.extend([
-                    "strace".to_string(),
-                    "-f".to_string(),
-                    "-e".to_string(),
-                    "trace=process,network,file".to_string(),
-                    "-o".to_string(),
-                    trace_out.to_string_lossy().to_string(),
-                    "--".to_string(),
-                ]);
-            }
-            raw_cmd.push("bwrap".to_string());
-            raw_cmd.extend(bwrap_args);
-            let full_command = limits.wrap_with_systemd_scope(raw_cmd);
+                let use_nsenter = volt::mcp::probe_nsenter_sandbox(child_pid, has_proxy_isolation);
+                if has_proxy_isolation {
+                    let mgr = TcpdumpManager::new(&case.pcaps_dir(), config.pcap_rotate_mb)
+                        .with_sandbox_pid(child_pid);
+                    if let Ok(td_child) = mgr.spawn() {
+                        session_info.tcpdump_pid = Some(td_child.id());
+                        let _ = session_info.save(&session_file_path);
+                        if let Ok(mut g) = shared_tcpdump_child.lock() {
+                            *g = Some(td_child);
+                        }
+                    }
+                }
 
-            let pcaps_for_hook = case.pcaps_dir();
-            let rotate_mb = config.pcap_rotate_mb;
-            let hook_tcpdump_child = shared_tcpdump_child.clone();
-            let session_file_for_hook = session_file_path.clone();
-            let mut session_info_for_hook = session_info.clone();
+                let runner = volt::mcp::McpIsolationRunner::Sandbox {
+                    case_dir: case.dir.clone(),
+                    profile: profile.clone(),
+                    proxy: case.metadata.proxy.clone(),
+                    headless,
+                    ephemeral,
+                    keepalive_pid: Some(child_pid),
+                    use_nsenter,
+                };
+                let keepalive = Arc::new(std::sync::Mutex::new(Some(child)));
+                let rc = run_mcp_mode_loop(
+                    &case,
+                    BackendKind::Sandbox,
+                    runner,
+                    vault.clone(),
+                    Some(keepalive.clone()),
+                    limits.timeout_secs,
+                    mcp_port,
+                    mcp_token.clone(),
+                )
+                .await?;
+                if let Ok(mut g) = keepalive.lock() {
+                    if let Some(mut c) = g.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
+                drop(seccomp_fd);
+                rc
+            } else {
+                let seccomp_fd = seccomp::create_seccomp_fd().ok().flatten();
+                let launcher = SandboxLauncher::new(&case.dir, profile)
+                    .with_proxy(&case.metadata.proxy)
+                    .with_headless(headless)
+                    .with_ephemeral(ephemeral);
+                let bwrap_args = launcher.build_bwrap_args_with_seccomp(
+                    &mounts,
+                    user_command,
+                    seccomp_fd.as_ref().map(|f| f.as_raw_fd()),
+                );
+                seccomp_fd_guard = seccomp_fd;
 
-            match pty_recorder.run_session_controlled(
-                &full_command,
-                vault.clone(),
-                Some(&limits),
-                move |child_pid| {
-                    if has_proxy_isolation {
-                        std::thread::spawn(move || {
-                            let host_ns = std::fs::read_link("/proc/self/ns/net").ok();
-                            let child_ns_path = format!("/proc/{}/ns/net", child_pid);
-                            for _ in 0..20 {
-                                if let (Some(ref h), Ok(c)) = (&host_ns, std::fs::read_link(&child_ns_path)) {
-                                    if &c != h {
-                                        break;
+                let mut raw_cmd = Vec::new();
+                if trace_syscalls {
+                    let trace_out = case.dir.join("logs/syscalls.trace");
+                    let _ = std::fs::create_dir_all(case.dir.join("logs"));
+                    raw_cmd.extend([
+                        "strace".to_string(),
+                        "-f".to_string(),
+                        "-e".to_string(),
+                        "trace=process,network,file".to_string(),
+                        "-o".to_string(),
+                        trace_out.to_string_lossy().to_string(),
+                        "--".to_string(),
+                    ]);
+                }
+                raw_cmd.push("bwrap".to_string());
+                raw_cmd.extend(bwrap_args);
+                let full_command = limits.wrap_with_systemd_scope(raw_cmd);
+
+                let pcaps_for_hook = case.pcaps_dir();
+                let rotate_mb = config.pcap_rotate_mb;
+                let hook_tcpdump_child = shared_tcpdump_child.clone();
+                let session_file_for_hook = session_file_path.clone();
+                let mut session_info_for_hook = session_info.clone();
+
+                match pty_recorder.run_session_controlled(
+                    &full_command,
+                    vault.clone(),
+                    Some(&limits),
+                    move |child_pid| {
+                        if has_proxy_isolation {
+                            std::thread::spawn(move || {
+                                let host_ns = std::fs::read_link("/proc/self/ns/net").ok();
+                                let child_ns_path = format!("/proc/{}/ns/net", child_pid);
+                                for _ in 0..20 {
+                                    if let (Some(ref h), Ok(c)) = (&host_ns, std::fs::read_link(&child_ns_path)) {
+                                        if &c != h {
+                                            break;
+                                        }
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(50));
+                                }
+                                let mgr = TcpdumpManager::new(&pcaps_for_hook, rotate_mb).with_sandbox_pid(child_pid);
+                                if let Ok(td_child) = mgr.spawn() {
+                                    session_info_for_hook.container_pid = Some(child_pid);
+                                    session_info_for_hook.tcpdump_pid = Some(td_child.id());
+                                    let _ = session_info_for_hook.save(&session_file_for_hook);
+                                    if let Ok(mut g) = hook_tcpdump_child.lock() {
+                                        *g = Some(td_child);
                                     }
                                 }
-                                std::thread::sleep(std::time::Duration::from_millis(50));
-                            }
-                            let mgr = TcpdumpManager::new(&pcaps_for_hook, rotate_mb).with_sandbox_pid(child_pid);
-                            if let Ok(td_child) = mgr.spawn() {
-                                session_info_for_hook.container_pid = Some(child_pid);
-                                session_info_for_hook.tcpdump_pid = Some(td_child.id());
-                                let _ = session_info_for_hook.save(&session_file_for_hook);
-                                if let Ok(mut g) = hook_tcpdump_child.lock() {
-                                    *g = Some(td_child);
-                                }
-                            }
-                        });
+                            });
+                        }
+                    },
+                ) {
+                    Ok(code) => code,
+                    Err(e) => {
+                        if user_command.is_some() {
+                            bail!("Aborted scripted execution because sandbox namespace isolation failed: {}", e);
+                        }
+                        tracing::warn!("bwrap container launch error: {}", e);
+                        println!("\n[VOLT] Falling back to direct instrumented shell...");
+                        pty_recorder.run_session(&["/bin/bash".to_string()], vault.clone())?
                     }
-                },
-            ) {
-                Ok(code) => code,
-                Err(e) => {
-                    if user_command.is_some() {
-                        bail!("Aborted scripted execution because sandbox namespace isolation failed: {}", e);
-                    }
-                    tracing::warn!("bwrap container launch error: {}", e);
-                    println!("\n[VOLT] Falling back to direct instrumented shell...");
-                    pty_recorder.run_session(&["/bin/bash".to_string()], vault.clone())?
                 }
             }
         }
@@ -829,45 +927,107 @@ async fn handle_start(
                 pm_opts.clone(),
             )
             .with_proxy(&case.metadata.proxy);
-            let run_args = launcher.build_run_args(&mounts, user_command);
-
-            let cname_for_hook = case_name.to_string();
-            let pcaps_for_hook = case.pcaps_dir();
-            let rotate_mb = config.pcap_rotate_mb;
-            let hook_tcpdump_child = shared_tcpdump_child.clone();
             let is_ephemeral = pm_opts.ephemeral;
 
-            let code = pty_recorder.run_session_controlled(
-                &run_args,
-                vault.clone(),
-                Some(&limits),
-                move |_| {
-                    std::thread::spawn(move || {
-                        for _ in 0..30 {
-                            if let Some(pid) = PodmanLauncher::container_pid(&cname_for_hook) {
-                                let mgr = TcpdumpManager::new(&pcaps_for_hook, rotate_mb)
-                                    .with_sandbox_pid(pid);
-                                if let Ok(td_child) = mgr.spawn() {
-                                    if let Ok(mut g) = hook_tcpdump_child.lock() {
-                                        *g = Some(td_child);
-                                    }
-                                }
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(100));
-                        }
-                    });
-                },
-            )?;
+            if mcp_mode {
+                let keepalive_cmd = "trap 'exit 0' TERM INT; while :; do sleep 1; done";
+                let mut run_args = launcher.build_run_args(&mounts, Some(keepalive_cmd));
+                run_args.retain(|a| a != "-it");
+                let child = std::process::Command::new(&run_args[0])
+                    .args(&run_args[1..])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .map_err(|e| anyhow::anyhow!("Failed to start Podman MCP container: {}", e))?;
 
-            if !is_ephemeral {
-                let _ = PodmanLauncher::record_container_diff(
-                    case_name,
-                    &case.evidence_dir().join("file_changes.jsonl"),
-                );
+                // Wait for container to register PID
+                for _ in 0..40 {
+                    if let Some(pid) = PodmanLauncher::container_pid(case_name) {
+                        session_info.container_pid = Some(pid);
+                        let mgr = TcpdumpManager::new(&case.pcaps_dir(), config.pcap_rotate_mb)
+                            .with_sandbox_pid(pid);
+                        if let Ok(td_child) = mgr.spawn() {
+                            session_info.tcpdump_pid = Some(td_child.id());
+                            if let Ok(mut g) = shared_tcpdump_child.lock() {
+                                *g = Some(td_child);
+                            }
+                        }
+                        let _ = session_info.save(&session_file_path);
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+
+                let runner = volt::mcp::McpIsolationRunner::Podman {
+                    case_name: case_name.to_string(),
+                };
+                let keepalive = Arc::new(std::sync::Mutex::new(Some(child)));
+                let rc = run_mcp_mode_loop(
+                    &case,
+                    BackendKind::Podman,
+                    runner,
+                    vault.clone(),
+                    Some(keepalive.clone()),
+                    limits.timeout_secs,
+                    mcp_port,
+                    mcp_token.clone(),
+                )
+                .await?;
+
+                if !is_ephemeral {
+                    let _ = PodmanLauncher::record_container_diff(
+                        case_name,
+                        &case.evidence_dir().join("file_changes.jsonl"),
+                    );
+                }
                 PodmanLauncher::stop_container(case_name);
+                if let Ok(mut g) = keepalive.lock() {
+                    if let Some(mut c) = g.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
+                rc
+            } else {
+                let run_args = launcher.build_run_args(&mounts, user_command);
+                let cname_for_hook = case_name.to_string();
+                let pcaps_for_hook = case.pcaps_dir();
+                let rotate_mb = config.pcap_rotate_mb;
+                let hook_tcpdump_child = shared_tcpdump_child.clone();
+
+                let code = pty_recorder.run_session_controlled(
+                    &run_args,
+                    vault.clone(),
+                    Some(&limits),
+                    move |_| {
+                        std::thread::spawn(move || {
+                            for _ in 0..30 {
+                                if let Some(pid) = PodmanLauncher::container_pid(&cname_for_hook) {
+                                    let mgr = TcpdumpManager::new(&pcaps_for_hook, rotate_mb)
+                                        .with_sandbox_pid(pid);
+                                    if let Ok(td_child) = mgr.spawn() {
+                                        if let Ok(mut g) = hook_tcpdump_child.lock() {
+                                            *g = Some(td_child);
+                                        }
+                                    }
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(100));
+                            }
+                        });
+                    },
+                )?;
+
+                if !is_ephemeral {
+                    let _ = PodmanLauncher::record_container_diff(
+                        case_name,
+                        &case.evidence_dir().join("file_changes.jsonl"),
+                    );
+                    PodmanLauncher::stop_container(case_name);
+                }
+                code
             }
-            code
         }
 
         BackendKind::Kvm => {
@@ -892,11 +1052,9 @@ async fn handle_start(
             )
             .with_proxy(&case.metadata.proxy);
 
-            // Ensure vm/ dir exists for gateway/QMP sockets before spawning gateways
             std::fs::create_dir_all(case.dir.join("vm"))?;
             let ssh_p = launcher.options.ssh_port;
 
-            // Spawn detached L2 switches (`switch:<name>`), transparent KVM gateways (`proxy` / `sink`), + FakeNet
             for (idx, spec) in launcher.resolved_net_specs()?.iter().enumerate() {
                 let net_id = format!("net{}", idx);
                 match spec {
@@ -950,10 +1108,57 @@ async fn handle_start(
                 ..Default::default()
             };
 
-            pty_recorder.run_session_controlled(&qemu_args, vault.clone(), Some(&limits), |_| {})?
+            if mcp_mode {
+                let qemu_log = case.dir.join("logs/qemu_mcp.log");
+                let _ = std::fs::create_dir_all(case.dir.join("logs"));
+                let log_f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&qemu_log)?;
+                let child = std::process::Command::new(&qemu_args[0])
+                    .args(&qemu_args[1..])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(log_f.try_clone()?)
+                    .stderr(log_f)
+                    .spawn()
+                    .map_err(|e| anyhow::anyhow!("Failed to spawn QEMU for --mcp: {}", e))?;
+
+                let runner = volt::mcp::McpIsolationRunner::Kvm {
+                    case_dir: case.dir.clone(),
+                    ssh_port: ssh_p,
+                };
+                let keepalive = Arc::new(std::sync::Mutex::new(Some(child)));
+                let rc = run_mcp_mode_loop(
+                    &case,
+                    BackendKind::Kvm,
+                    runner,
+                    vault.clone(),
+                    Some(keepalive.clone()),
+                    limits.timeout_secs,
+                    mcp_port,
+                    mcp_token.clone(),
+                )
+                .await?;
+                if let Ok(mut g) = keepalive.lock() {
+                    if let Some(mut c) = g.take() {
+                        let _ = KvmLauncher::qmp_powerdown(&case.dir);
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
+                rc
+            } else {
+                pty_recorder.run_session_controlled(&qemu_args, vault.clone(), Some(&limits), |_| {})?
+            }
         }
     };
     drop(seccomp_fd_guard);
+
+    let mcp_audit = case.evidence_dir().join("mcp_audit.jsonl");
+    if mcp_audit.exists() {
+        let _ = vault.record_file(&mcp_audit, "MCP_AUDIT_LOG");
+    }
 
     // 8. Record overlay/upper file_changes.jsonl
     if let Err(e) = file_diff.diff_and_record(&case.evidence_dir(), vault.clone()) {
@@ -996,6 +1201,55 @@ async fn handle_start(
     println!("  Seal evidence with:   volt seal --case {}", case_name);
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_mcp_mode_loop(
+    case: &Case,
+    backend: BackendKind,
+    runner: volt::mcp::McpIsolationRunner,
+    vault: Arc<EvidenceVault>,
+    keepalive: Option<Arc<std::sync::Mutex<Option<std::process::Child>>>>,
+    timeout_secs: Option<u64>,
+    mcp_port: Option<u16>,
+    mcp_token: Option<String>,
+) -> Result<i32> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let rt = Arc::new(volt::mcp::McpRuntime::new(
+        case.clone(),
+        backend,
+        runner,
+        vault.clone(),
+        tx,
+        mcp_token,
+    ));
+    let handle = volt::mcp::start_mcp_server(rt, mcp_port).await?;
+    let _ = vault.record_event("MCP_SERVER_START", &handle.http_url);
+
+    println!("🤖 VOLT MCP Server Running (Strict In-Box Execution — Zero Host Escape)");
+    println!("  MCP HTTP URL:     {}", handle.http_url);
+    println!("  MCP Stdio Bridge: volt mcp-bridge {}", case.metadata.case_name);
+    println!("  MCP Unix Socket:  {}", handle.unix_socket.display());
+    println!("  Client Config:    {}", handle.config_path.display());
+    if let Some(ref tok) = handle.bearer_token {
+        println!("  Auth Header:      Authorization: Bearer {}", tok);
+    }
+    println!("  Observer Console: READ-ONLY (watching AI commands live; terminal input disabled here)");
+    println!("  Manual Step-In:   Open another terminal and run:  volt join {}", case.metadata.case_name);
+    println!("  Stop MCP Box:     Press 'q' or Ctrl+C\n");
+
+    let rc = volt::mcp::run_mcp_observer_loop(
+        &case.metadata.case_name,
+        rx,
+        &handle,
+        keepalive,
+        timeout_secs,
+    )
+    .await;
+
+    handle.stop();
+    let _ = vault.record_event("MCP_SERVER_STOP", &format!("exit_code:{}", rc));
+    Ok(rc)
 }
 
 fn handle_exec(
@@ -2060,6 +2314,9 @@ async fn handle_detonate(
         true,
         trace_syscalls,
         Some(&exec_cmd),
+        false,
+        None,
+        None,
     )
     .await;
 
@@ -2320,10 +2577,10 @@ fn handle_guide(topic: &str) -> Result<()> {
 
     if !matches!(
         t.as_str(),
-        "all" | "build" | "sandbox" | "podman" | "kvm" | "network" | "forensics" | "detonate"
+        "all" | "build" | "sandbox" | "podman" | "kvm" | "network" | "forensics" | "detonate" | "mcp"
     ) {
         bail!(
-            "Unknown guide topic '{}'. Choose one of: all | build | sandbox | podman | kvm | network | forensics | detonate",
+            "Unknown guide topic '{}'. Choose one of: all | build | sandbox | podman | kvm | network | forensics | detonate | mcp",
             topic
         );
     }
@@ -2444,6 +2701,20 @@ fn handle_guide(topic: &str) -> Result<()> {
     volt verify <CASE>.volt [--decrypt]
     volt unseal <CASE>
     volt shred <CASE> --yes\n"
+        );
+    }
+
+    if show("mcp") {
+        println!(
+            "=== 8. AI MCP SANDBOX MODE (`volt start --mcp`) ===
+  Give an AI agent isolated PC/OS execution (zero host escape) while watching every command live:
+    volt init AI-BOX --backend podman --image docker.io/ubuntu:24.04 --proxy socks5h://127.0.0.1:9050
+    volt start AI-BOX --mcp --mcp-port 8765 --mcp-token mysecret
+
+  Observer vs Manual Intervention:
+    • Terminal 1 (`--mcp`): READ-ONLY live observer stream (AI tool calls logged to evidence/mcp_audit.jsonl)
+    • Terminal 2 (`volt join AI-BOX`): Full interactive operator shell inside the exact same isolated box!
+    • Stdio bridge for Claude/Cursor/Antigravity:  volt mcp-bridge AI-BOX\n"
         );
     }
 

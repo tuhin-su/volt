@@ -268,6 +268,13 @@ Verify host build tools (`rustc`, `cargo`, `setcap`), backend binaries (`bwrap`,
 ### 23. `volt tui` *(aliases: `ui`, `dashboard`)*
 Launch VOLT's zero-dependency full-screen terminal UI to create cases, pick backends/profiles interactively, start/join/stop sessions, detonate samples, inspect triage/MITRE ATT&CK/PCAP/hash-chain/FakeNet logs, run diffs, generate reports, seal/encrypt/unseal/verify vaults, manage virtual switches, and shred cases without memorizing CLI flags.
 
+### 24. `volt start <CASE> --mcp` & `volt mcp-bridge <CASE>` *(AI Sandbox / PC-Use Mode)*
+Start an isolated AI execution environment where MCP clients (Claude Desktop, Cursor, Antigravity, MCP Inspector) can execute commands, install packages, read/write files, manage synced environment variables, and capture screenshots **strictly inside the VOLT box with zero outside host access**:
+- **Start MCP box:** `volt start BOX-01 --mcp` (or `--backend podman --image docker.io/alpine:latest --mcp`, or `--backend kvm --cloud-init --ssh-port 2222 --mcp`)
+- **HTTP Streamable Endpoint:** `http://127.0.0.1:<PORT>/mcp` (supports optional `--mcp-port` and `--mcp-token <SECRET>`)
+- **Stdio Client Config:** `"command": "volt", "args": ["mcp-bridge", "<CASE>"]` (also written automatically to `<case>/mcp/mcp_client_config.json`)
+- **Read-Only Live Observer:** The terminal where `volt start --mcp` was launched streams every AI tool call, argument, exit code, and output preview live into `evidence/mcp_audit.jsonl` + `chain.jsonl` while blocking keyboard command input. To intervene or execute commands manually inside the exact same box, open another terminal and run `volt join <CASE>`.
+
 #### Interactive TUI Keybindings & Panes
 | Key | Action | Scope |
 |---|---|---|

@@ -201,7 +201,7 @@ pub enum Commands {
 
     #[command(
         about = "Start an isolated VOLT session (sandbox, podman, or kvm) with always-on capture",
-        after_help = "Examples:\n  volt start IR-01\n  volt start VM-01 --vm-net sink --vm-display vnc\n  volt start IR-01 --headless --ephemeral --timeout 120"
+        after_help = "Examples:\n  volt start IR-01\n  volt start VM-01 --vm-net sink --vm-display vnc\n  volt start BOX-01 --mcp                 # AI MCP endpoint + read-only observer\n  volt start IR-01 --headless --ephemeral --timeout 120"
     )]
     Start {
         #[arg(short, long, help = "Case identifier to launch into")]
@@ -252,6 +252,15 @@ pub enum Commands {
 
         #[arg(long, help = "Trace syscalls inside container via strace (logs/syscalls.trace)")]
         trace: bool,
+
+        #[arg(long, help = "Start isolated AI MCP server mode (read-only live observer here; use 'volt join' in another terminal to intervene)")]
+        mcp: bool,
+
+        #[arg(long, help = "Localhost TCP port for MCP HTTP endpoint when --mcp is set (default: auto free port)")]
+        mcp_port: Option<u16>,
+
+        #[arg(long, help = "Optional Bearer token required by MCP HTTP endpoint")]
+        mcp_token: Option<String>,
     },
 
     #[command(
@@ -549,7 +558,7 @@ pub enum Commands {
     Guide {
         #[arg(
             default_value = "all",
-            help = "Topic: all | build | sandbox | podman | kvm | network | forensics | detonate"
+            help = "Topic: all | build | sandbox | podman | kvm | network | forensics | detonate | mcp"
         )]
         topic: String,
     },
@@ -563,6 +572,15 @@ pub enum Commands {
         after_help = "TUI Controls:\n  ↑/↓ or j/k : Select case or action     Tab / 1-5 : Switch panes & tabs\n  c          : Create new case wizard    d         : Detonate sample wizard\n  s / a      : Start / Join session      t / v     : Triage / Verify vault\n  x          : Shred / Delete case       w / D     : Switch Manager / Doctor\n  /          : Filter cases              ? / q     : Guide / Quit"
     )]
     Tui,
+
+    #[command(about = "Bridge stdio MCP JSON-RPC to an active 'volt start --mcp' box for Claude/Cursor/Antigravity")]
+    McpBridge {
+        #[arg(short, long, help = "Active --mcp case identifier")]
+        case: Option<String>,
+
+        #[arg(help = "Active --mcp case identifier (positional)")]
+        case_pos: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]

@@ -5,10 +5,10 @@
 [![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](https://www.rust-lang.org)
 
 > **A forensic-grade isolated execution environment for Cybersecurity Investigations, Red Teaming, Incident Response, and Malware Analysis.**  
-> *Supports 3 execution backends (`sandbox` bwrap/seccomp, `podman` OCI/CDI, and `kvm` QEMU with bare-metal SMBIOS), a full-screen interactive `volt tui` dashboard, built-in `volt doctor` & `volt guide`, a transparent L2/L3 VM Gateway & TLS FakeNet sink, wire-speed PCAP recording & JA3/beacon triage, PE/ELF/XOR/YARA/MITRE/STIX 2.1 analysis, one-command `volt detonate`, `volt diff`, and court-admissible SHA-256 hash chains with at-rest GPG encryption.*
+> *Supports 3 execution backends (`sandbox` bwrap/seccomp, `podman` OCI/CDI, and `kvm` QEMU with bare-metal SMBIOS), an isolated AI sandbox mode (`volt start --mcp` + `volt mcp-bridge`) with read-only live observer terminal, a full-screen `volt tui` dashboard, built-in `volt doctor` & `volt guide`, a transparent L2/L3 VM Gateway & TLS FakeNet sink, wire-speed PCAP recording & JA3/beacon triage, PE/ELF/XOR/YARA/MITRE/STIX 2.1 analysis, one-command `volt detonate`, `volt diff`, and court-admissible SHA-256 hash chains with at-rest GPG encryption.*
 
 > [!TIP]
-> **Looking for the full 23-command CLI & TUI User Manual?** See the **[Complete Operator Reference & User Manual](docs/USER_MANUAL.md)** (or run `volt tui`, `volt guide`, or `volt doctor` directly in your terminal).
+> **Looking for the full 24-command CLI, TUI & MCP User Manual?** See the **[Complete Operator Reference & User Manual](docs/USER_MANUAL.md)** (or run `volt tui`, `volt guide`, or `volt doctor` directly in your terminal).
 
 ---
 

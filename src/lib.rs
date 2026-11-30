@@ -7,4 +7,5 @@ pub mod network;
 pub mod recorder;
 pub mod sandbox;
 pub mod screenshot;
+pub mod tui;
 pub mod utils;

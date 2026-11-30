@@ -174,6 +174,8 @@ Global flags accepted before any subcommand:
 - `-v, --verbose` — Enable debug tracing logs.
 - `--config <CONFIG>` — Load custom `volt.toml` instead of auto-discovery.
 
+> **Built-in Terminal Help:** Run `volt --help` for full examples & build steps, `volt guide [build|sandbox|podman|kvm|network|forensics|detonate]` for interactive workflows, and `volt doctor` to inspect your machine's dependency & kernel readiness.
+
 ### 1. `volt init [CASE]`
 Create and register a new case vault and genesis hash block (`chain.jsonl` Block 0).
 ```bash
@@ -256,6 +258,32 @@ Independently verify any sealed case directory OR exported `.volt` / `.tar.gz` b
 
 ### 20. `volt shred [CASE] --yes`
 Overwrite files securely before deleting a sensitive case directory (`--yes` required).
+
+### 21. `volt guide [TOPIC]` *(aliases: `manual`, `quickstart`, `howto`)*
+Display VOLT's built-in build, installation, and operator manual directly in the terminal (`all | build | sandbox | podman | kvm | network | forensics | detonate`).
+
+### 22. `volt doctor`
+Verify host build tools (`rustc`, `cargo`, `setcap`), backend binaries (`bwrap`, `tcpdump`, `podman`, `xz`, `qemu-system-x86_64`, `qemu-img`), TLS/crypto tools (`openssl`, `python3`, `gpg`), optional tools (`yara`, `volatility3`, `strace`), `/dev/kvm` R/W access, and `userns_clone`.
+
+### 23. `volt tui` *(aliases: `ui`, `dashboard`)*
+Launch VOLT's zero-dependency full-screen terminal UI to create cases, pick backends/profiles interactively, start/join/stop sessions, detonate samples, inspect triage/MITRE ATT&CK/PCAP/hash-chain/FakeNet logs, run diffs, generate reports, seal/encrypt/unseal/verify vaults, manage virtual switches, and shred cases without memorizing CLI flags.
+
+#### Interactive TUI Keybindings & Panes
+| Key | Action | Scope |
+|---|---|---|
+| `↑` / `↓` or `j` / `k` | Navigate cases, actions, or scroll logs | Global / Pane |
+| `Tab` / `←` / `→` | Switch between Case Explorer and Detail Panes / Tabs | Main Screen |
+| `1` – `5` | Jump to Tab: `1:Overview/Act`, `2:Triage/MITRE`, `3:Audit Logs`, `4:Report/Term`, `5:Switches/Doctor` | Main Screen |
+| `Enter` | Open selected case actions OR execute highlighted action | Main Screen |
+| `/` | Live filter case list by name, backend, or mode | Case Explorer |
+| `c` | Open **Create New Case Wizard** (`sandbox`/`podman`/`kvm`, profile, proxy, image, flags) | Global |
+| `d` | Open **Automated Detonate Sample Wizard** | Global |
+| `s` / `a` / `r` | Start active session (`volt start`) / Join (`volt join`) / Refresh case list | Selected Case |
+| `t` / `v` / `e` | Run `volt triage` / `volt verify` (prompts GPG passphrase if encrypted) / `volt env` | Selected Case |
+| `b` | Verify an external `.volt` / `.tar.gz` bundle path | Global |
+| `w` | Open **Virtual L2 Switch & Linux Bridge Manager** | Global |
+| `x` | Open guarded **Delete / Shred Confirmation** modal (`type case name or YES`) | Selected Case |
+| `D` / `g` or `?` / `q` | View `volt doctor` readiness / `volt guide` manual / Quit cleanly | Global |
 
 ---
 

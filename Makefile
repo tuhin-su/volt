@@ -15,9 +15,25 @@ SUDO ?= $(shell \
 	fi \
 )
 
-.PHONY: all build release install uninstall test clean
+.PHONY: all build release install uninstall test clean help doctor
 
 all: release
+
+help:
+	@echo "⚡ VOLT Build & Installation Targets:"
+	@echo "  make release          Compile optimized release binary (target/release/volt)"
+	@echo "  make build            Compile debug binary (target/debug/volt)"
+	@echo "  make install          Build & install to $(PREFIX)/bin + $(SHAREDIR)/profiles + setcap"
+	@echo "  make doctor           Run host dependency & KVM/namespace readiness check"
+	@echo "  make test             Run cargo test suite"
+	@echo "  make uninstall        Remove installed binary & hardware profiles"
+	@echo "  make clean            Clean Cargo build artifacts"
+	@echo ""
+	@echo "User-local install:     PREFIX=\$$HOME/.local make install"
+	@echo "Full CLI help & guide:  ./target/release/volt --help  |  ./target/release/volt guide"
+
+doctor:
+	@cargo run --quiet --offline -- doctor
 
 build:
 	cargo build

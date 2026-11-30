@@ -315,10 +315,16 @@ async fn test_proxy_manager_unix_to_tcp_bridge() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
-        if let Ok((mut sock, _)) = listener.accept().await {
-            let mut buf = [0u8; 64];
-            if let Ok(n) = sock.read(&mut buf).await {
-                let _ = sock.write_all(&buf[..n]).await;
+        loop {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = sock.read(&mut buf).await {
+                        if n > 0 {
+                            let _ = sock.write_all(&buf[..n]).await;
+                        }
+                    }
+                });
             }
         }
     });

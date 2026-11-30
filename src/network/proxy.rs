@@ -291,26 +291,9 @@ async fn handle_client(
             .await
             .with_context(|| format!("Cannot reach upstream proxy at {}", upstream_addr))?;
 
-        let mut head = Vec::with_capacity(512);
+        let mut head = Vec::with_capacity(4096);
         head.push(first[0]);
-        if matches!(first[0], b'C' | b'G' | b'P' | b'H' | b'D' | b'O') {
-            let mut extra = [0u8; 511];
-            if let Ok(Ok(m)) = tokio::time::timeout(Duration::from_millis(25), client.read(&mut extra)).await {
-                if m > 0 {
-                    head.extend_from_slice(&extra[..m]);
-                    let txt = String::from_utf8_lossy(&head);
-                    if let Some(line) = txt.lines().next() {
-                        let parts: Vec<&str> = line.split_whitespace().collect();
-                        if parts.len() >= 2 && parts[0].eq_ignore_ascii_case("CONNECT") {
-                            let (h, p) = parts[1].rsplit_once(':').unwrap_or((parts[1], "443"));
-                            log_proxy_connection(conn_log, "http_connect", h, p.parse().unwrap_or(443));
-                        } else if parts.len() >= 2 && (parts[1].starts_with("http://") || parts[1].starts_with("https://")) {
-                            log_proxy_connection(conn_log, "http_proxy", parts[1], 80);
-                        }
-                    }
-                }
-            }
-        } else if first[0] == 0x05 {
+        if first[0] == 0x05 {
             // Transparent SOCKS5 passthrough while still parsing destination host/port for proxy_connections.jsonl
             return handle_socks5_passthrough_logged(
                 client,
@@ -320,6 +303,35 @@ async fn handle_client(
                 upstream_port,
             )
             .await;
+        }
+
+        // Drain any bytes already buffered on the Unix socket so the initial write isn't split into a 1-byte segment
+        let mut extra = [0u8; 4095];
+        match client.try_read(&mut extra) {
+            Ok(m) if m > 0 => head.extend_from_slice(&extra[..m]),
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if matches!(first[0], b'C' | b'G' | b'P' | b'H' | b'D' | b'O') {
+                    if let Ok(Ok(m)) = tokio::time::timeout(Duration::from_millis(15), client.read(&mut extra)).await {
+                        if m > 0 {
+                            head.extend_from_slice(&extra[..m]);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if matches!(first[0], b'C' | b'G' | b'P' | b'H' | b'D' | b'O') && head.len() > 1 {
+            let txt = String::from_utf8_lossy(&head);
+            if let Some(line) = txt.lines().next() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 2 && parts[0].eq_ignore_ascii_case("CONNECT") {
+                    let (h, p) = parts[1].rsplit_once(':').unwrap_or((parts[1], "443"));
+                    log_proxy_connection(conn_log, "http_connect", h, p.parse().unwrap_or(443));
+                } else if parts.len() >= 2 && (parts[1].starts_with("http://") || parts[1].starts_with("https://")) {
+                    log_proxy_connection(conn_log, "http_proxy", parts[1], 80);
+                }
+            }
         }
 
         upstream.write_all(&head).await?;

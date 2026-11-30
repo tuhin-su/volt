@@ -1,13 +1,57 @@
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+const ROOT_AFTER_HELP: &str = "\
+Quick Start & Docs:
+  1. Launch interactive TUI dashboard:   volt tui
+  2. Check host tools & KVM readiness:   volt doctor
+  3. Built-in build & operator guide:    volt guide [build|sandbox|podman|kvm|network|forensics]
+  4. Detailed manual:  docs/USER_MANUAL.md";
+
+const ROOT_AFTER_LONG_HELP: &str = "\
+BUILD & INSTALL FROM SOURCE:
+  Prerequisites:  Rust 1.75+ (cargo), bubblewrap (sandbox), tcpdump, podman + xz (containers),
+                  qemu-system-x86_64 + qemu-img (kvm), openssl + python3 (FakeNet TLS), gpg (crypto)
+  Release build:  cargo build --release          (binary at ./target/release/volt)
+  Offline build:  cargo build --offline
+  System install: ./install.sh  (or: make install  |  user-local: PREFIX=$HOME/.local ./install.sh)
+  Verify setup:   volt doctor
+
+USAGE EXAMPLES:
+  1. Pentest / Clean IR Sandbox (shared tools, isolated $HOME, proxy enforced):
+     volt init ENG-01 --profile laptop-dell --proxy socks5h://127.0.0.1:9050
+     volt start ENG-01
+     volt join ENG-01                     # attach synced 2nd terminal
+
+  2. OCI / Minimal Container Box (Alpine, Kali, or .tar.xz / GPU CDI):
+     volt init ALP-01 --backend podman --image docker.io/alpine:latest --headless --ephemeral
+     volt start ALP-01
+
+  3. Live Malware KVM VM (bare-metal SMBIOS, offline FakeNet C2 + TLS SNI + auto PCAP):
+     volt init MAL-01 --backend kvm --image ./win10.qcow2 --vm-net sink --snapshot
+     volt start MAL-01
+     volt memdump MAL-01 && volt screenshot MAL-01
+
+  4. Automated One-Command Detonation & Forensic Pipeline:
+     volt detonate ./sample.bin --backend sandbox --timeout 20
+     volt diff BASE-01 DETONATE-sample-... --json
+
+  5. Forensic Triage, Audit Report, Encryption, & Bundle Verification:
+     volt triage ENG-01 && volt report ENG-01 --format html
+     volt seal ENG-01 --encrypt && volt export ENG-01 --output ENG-01.volt
+     volt verify ENG-01.volt --decrypt
+
+Need step-by-step instructions? Run 'volt guide' or open docs/USER_MANUAL.md.";
+
 #[derive(Parser, Debug)]
 #[command(
     name = "volt",
     author = "VOLT Security Team",
     version,
     about = "Volatile Observation & Logging Terminal — Sandboxed, Podman/CDI & KVM/QEMU security lab and forensic vault",
-    long_about = "VOLT provides isolated sandbox, Podman/CDI container, and KVM/QEMU virtual machine boxes for cyber operations with always-on recording of terminal I/O, network packets, screenshots, and file changes into a tamper-evident hash-chained vault."
+    long_about = "VOLT provides isolated sandbox, Podman/CDI container, and KVM/QEMU virtual machine boxes for cyber operations with always-on recording of terminal I/O, network packets, screenshots, and file changes into a tamper-evident hash-chained vault.",
+    after_help = ROOT_AFTER_HELP,
+    after_long_help = ROOT_AFTER_LONG_HELP
 )]
 pub struct Cli {
     #[arg(short, long, global = true, help = "Enable verbose debug logging")]
@@ -22,7 +66,10 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    #[command(about = "Initialize a new evidence case / security box")]
+    #[command(
+        about = "Initialize a new evidence case / security box",
+        after_help = "Examples:\n  volt init IR-01 --profile laptop-dell --proxy socks5h://127.0.0.1:9050\n  volt init BOX-01 --backend podman --image docker.io/alpine:latest --headless\n  volt init VM-01 --backend kvm --image ./vm.qcow2 --vm-net sink --snapshot"
+    )]
     Init {
         #[arg(short, long, help = "Unique case identifier (e.g. IR-2026-0042)")]
         case: Option<String>,
@@ -108,7 +155,7 @@ pub enum Commands {
 
         #[arg(
             long = "vm-net",
-            help = "KVM NIC spec (repeatable): none | user | proxy | switch[:name] | br:<bridge> | tap:<iface>"
+            help = "KVM NIC spec (repeatable): none | user | proxy | sink | switch[:name] | br:<bridge> | tap:<iface>"
         )]
         vm_net: Vec<String>,
 
@@ -152,7 +199,10 @@ pub enum Commands {
         evidence_id: Option<String>,
     },
 
-    #[command(about = "Start an isolated VOLT session (sandbox, podman, or kvm) with always-on capture")]
+    #[command(
+        about = "Start an isolated VOLT session (sandbox, podman, or kvm) with always-on capture",
+        after_help = "Examples:\n  volt start IR-01\n  volt start VM-01 --vm-net sink --vm-display vnc\n  volt start IR-01 --headless --ephemeral --timeout 120"
+    )]
     Start {
         #[arg(short, long, help = "Case identifier to launch into")]
         case: Option<String>,
@@ -190,7 +240,7 @@ pub enum Commands {
 
         #[arg(
             long = "vm-net",
-            help = "Override KVM NIC spec (repeatable): none | user | proxy | switch[:name] | br:<bridge> | tap:<iface>"
+            help = "Override KVM NIC spec (repeatable): none | user | proxy | sink | switch[:name] | br:<bridge> | tap:<iface>"
         )]
         vm_net: Vec<String>,
 
@@ -250,7 +300,10 @@ pub enum Commands {
         tag: Option<String>,
     },
 
-    #[command(about = "Run static + YARA + IOC triage on a case (hashes, entropy, ELF/PE, URLs/IPs)")]
+    #[command(
+        about = "Run static + YARA + IOC triage on a case (hashes, entropy, ELF/PE, URLs/IPs)",
+        after_help = "Examples:\n  volt triage IR-01\n  volt triage MAL-01 --yara ./rules/malware.yar"
+    )]
     Triage {
         #[arg(short, long, help = "Case identifier")]
         case: Option<String>,
@@ -289,7 +342,10 @@ pub enum Commands {
         speed: f64,
     },
 
-    #[command(about = "Seal the evidence vault and compute cryptographic hash chain")]
+    #[command(
+        about = "Seal the evidence vault and compute cryptographic hash chain",
+        after_help = "Examples:\n  volt seal IR-01\n  VOLT_PASSPHRASE=secret volt seal IR-01 --encrypt"
+    )]
     Seal {
         #[arg(short, long, help = "Case identifier")]
         case: Option<String>,
@@ -328,7 +384,10 @@ pub enum Commands {
         yes: bool,
     },
 
-    #[command(about = "Verify the integrity of a sealed case or exported bundle")]
+    #[command(
+        about = "Verify the integrity of a sealed case or exported bundle",
+        after_help = "Examples:\n  volt verify ./cases/IR-01\n  volt verify IR-01.volt\n  VOLT_PASSPHRASE=secret volt verify IR-01.volt --decrypt"
+    )]
     Verify {
         #[arg(help = "Path to case directory or .volt bundle")]
         target: Option<PathBuf>,
@@ -340,7 +399,10 @@ pub enum Commands {
         decrypt: bool,
     },
 
-    #[command(about = "Generate a court-admissible forensic & operational audit report")]
+    #[command(
+        about = "Generate a court-admissible forensic & operational audit report",
+        after_help = "Examples:\n  volt report IR-01 --format html\n  VOLT_PASSPHRASE=secret volt report IR-01 --decrypt --format markdown"
+    )]
     Report {
         #[arg(short, long, help = "Case identifier to generate report for")]
         case: Option<String>,
@@ -426,7 +488,10 @@ pub enum Commands {
         export: bool,
     },
 
-    #[command(about = "Automated one-command sample detonation (stage -> isolate/trace -> PCAP/FakeNet -> triage -> MITRE/STIX -> report -> seal)")]
+    #[command(
+        about = "Automated one-command sample detonation (stage -> isolate/trace -> PCAP/FakeNet -> triage -> MITRE/STIX -> report -> seal)",
+        after_help = "Examples:\n  volt detonate ./sample.bin --backend sandbox --timeout 20\n  volt detonate ./malware.exe --backend kvm --image ./win10.qcow2 --timeout 60 --encrypt"
+    )]
     Detonate {
         #[arg(help = "Sample file or executable to detonate inside an isolated box")]
         sample: PathBuf,
@@ -462,7 +527,10 @@ pub enum Commands {
         encrypt: bool,
     },
 
-    #[command(about = "Compare artifacts, IOCs, MITRE ATT&CK techniques, and risk score between two cases")]
+    #[command(
+        about = "Compare artifacts, IOCs, MITRE ATT&CK techniques, and risk score between two cases",
+        after_help = "Examples:\n  volt diff CLEAN-BASE INFECTED-RUN\n  volt diff CLEAN-BASE INFECTED-RUN --json"
+    )]
     Diff {
         #[arg(help = "Baseline case ID or directory")]
         case_a: String,
@@ -473,6 +541,28 @@ pub enum Commands {
         #[arg(long, help = "Output comparison in JSON format")]
         json: bool,
     },
+
+    #[command(
+        about = "Built-in interactive guide for building, installing, and operating VOLT",
+        aliases = ["manual", "quickstart", "howto"]
+    )]
+    Guide {
+        #[arg(
+            default_value = "all",
+            help = "Topic: all | build | sandbox | podman | kvm | network | forensics | detonate"
+        )]
+        topic: String,
+    },
+
+    #[command(about = "Check host build tools, runtime dependencies, KVM, namespaces & CAP_NET_RAW readiness")]
+    Doctor,
+
+    #[command(
+        about = "Launch full interactive TUI workspace to create, start, audit, verify, & manage cases",
+        aliases = ["ui", "dashboard"],
+        after_help = "TUI Controls:\n  ↑/↓ or j/k : Select case or action     Tab / 1-5 : Switch panes & tabs\n  c          : Create new case wizard    d         : Detonate sample wizard\n  s / a      : Start / Join session      t / v     : Triage / Verify vault\n  x          : Shred / Delete case       w / D     : Switch Manager / Doctor\n  /          : Filter cases              ? / q     : Guide / Quit"
+    )]
+    Tui,
 }
 
 #[derive(Subcommand, Debug)]

@@ -35,6 +35,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     init_logging(cli.verbose);
 
+    let explicit_config = cli.config.clone();
     let config_path = cli.config.unwrap_or_else(|| {
         if Path::new("volt.toml").exists() {
             PathBuf::from("volt.toml")
@@ -383,6 +384,15 @@ async fn main() -> Result<()> {
             json,
         } => {
             handle_diff(&config, &case_a, &case_b, json)?;
+        }
+        Commands::Guide { topic } => {
+            handle_guide(&topic)?;
+        }
+        Commands::Doctor => {
+            handle_doctor();
+        }
+        Commands::Tui => {
+            volt::tui::run_tui(&config, explicit_config.as_deref())?;
         }
     }
 
@@ -2180,5 +2190,263 @@ fn handle_diff(config: &VoltConfig, case_a: &str, case_b: &str, json_out: bool) 
     println!("  New Contacted URLs:    {:?}", new_urls);
     println!("  New Executed Binaries: {:?}", new_cmds);
     println!("  New MITRE ATT&CK IDs:  {:?}", new_mitre);
+    Ok(())
+}
+
+fn find_in_path(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn check_cmd_version(bin: &str, flag: &str) -> (bool, String) {
+    match std::process::Command::new(bin).arg(flag).output() {
+        Ok(out) if out.status.success() => {
+            let first = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .chain(String::from_utf8_lossy(&out.stderr).lines())
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("installed")
+                .trim()
+                .to_string();
+            (true, first)
+        }
+        Ok(out) => (
+            true,
+            format!("present (exit {:?})", out.status.code().unwrap_or(-1)),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(1) => {
+            let loc = find_in_path(bin)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| bin.to_string());
+            (true, format!("installed at {} (exec restricted in sandbox)", loc))
+        }
+        Err(_) => (false, "not found in PATH".to_string()),
+    }
+}
+
+fn handle_doctor() {
+    println!("🩺 VOLT System Build & Runtime Readiness Check\n");
+
+    let build_tools = [
+        ("rustc", "--version", "Rust compiler (needed to build from source)"),
+        ("cargo", "--version", "Cargo package builder"),
+        ("setcap", "-h", "Optional POSIX capability grant for rootless PCAP"),
+    ];
+    println!("[Build & Install Tools]");
+    for (bin, flag, desc) in &build_tools {
+        let (ok, info) = check_cmd_version(bin, flag);
+        let icon = if ok { "✓" } else { "⚠" };
+        println!("  {} {:<18} {} — {}", icon, bin, if ok { &info } else { "MISSING" }, desc);
+    }
+
+    let runtime_tools = [
+        ("bwrap", "--version", "Required for --backend sandbox"),
+        ("tcpdump", "--version", "Required for sandbox/podman packet capture"),
+        ("podman", "--version", "Required for --backend podman"),
+        ("xz", "--version", "Needed for .tar.xz / .qcow2.xz image import"),
+        ("qemu-system-x86_64", "--version", "Required for --backend kvm"),
+        ("qemu-img", "--version", "Required for KVM QCOW2 overlays & snapshots"),
+        ("openssl", "version", "Needed for FakeNet HTTPS/TLS 443 cert generation"),
+        ("python3", "--version", "Needed for FakeNet TLS 443 sidecar"),
+        ("gpg", "--version", "Needed for --encrypt / --decrypt / unseal"),
+        ("yara", "--version", "Optional external YARA rules in volt triage"),
+        ("volatility3", "-h", "Optional Volatility3 plugins on KVM ELF cores"),
+        ("strace", "--version", "Optional --trace syscall capture"),
+    ];
+    println!("\n[Backend & Analysis Dependencies]");
+    let mut has_bwrap = false;
+    let mut has_podman = false;
+    let mut has_qemu = false;
+    let mut has_tls = true;
+    let mut has_gpg = false;
+    for (bin, flag, desc) in &runtime_tools {
+        let (ok, info) = check_cmd_version(bin, flag);
+        match *bin {
+            "bwrap" => has_bwrap = ok,
+            "podman" => has_podman = ok,
+            "qemu-system-x86_64" => has_qemu = ok && check_cmd_version("qemu-img", "--version").0,
+            "openssl" | "python3" => has_tls = has_tls && ok,
+            "gpg" => has_gpg = ok,
+            _ => {}
+        }
+        let icon = if ok { "✓" } else { "✗" };
+        let short_info: String = info.chars().take(48).collect();
+        println!("  {} {:<18} {:<48} ({})", icon, bin, if ok { short_info } else { "missing".to_string() }, desc);
+    }
+
+    println!("\n[Kernel & Hardware Capabilities]");
+    let kvm_path = Path::new("/dev/kvm");
+    let kvm_rw = std::fs::OpenOptions::new().read(true).write(true).open(kvm_path).is_ok();
+    println!(
+        "  {} /dev/kvm           {}",
+        if kvm_rw { "✓" } else { "⚠" },
+        if kvm_rw {
+            "Read/Write accessible (hardware KVM acceleration ready)"
+        } else if kvm_path.exists() {
+            "Exists, but not R/W for current user (add user to 'kvm' group or use --no-kvm)"
+        } else {
+            "Not present (QEMU will use TCG emulation with --no-kvm)"
+        }
+    );
+
+    if let Ok(v) = std::fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone") {
+        let trimmed = v.trim();
+        println!(
+            "  {} userns_clone       {} {}",
+            if trimmed == "1" { "✓" } else { "⚠" },
+            trimmed,
+            if trimmed == "1" { "(rootless bwrap supported)" } else { "(set sysctl kernel.unprivileged_userns_clone=1 for rootless bwrap)" }
+        );
+    }
+
+    println!("\n[Readiness Summary]");
+    println!("  • SANDBOX backend:     {}", if has_bwrap { "READY" } else { "MISSING 'bwrap' (install bubblewrap)" });
+    println!("  • PODMAN backend:      {}", if has_podman { "READY" } else { "MISSING 'podman'" });
+    println!("  • KVM/QEMU backend:    {}", if has_qemu { "READY" } else { "MISSING 'qemu-system-x86_64' / 'qemu-img'" });
+    println!("  • FakeNet TLS (443+):  {}", if has_tls { "READY" } else { "PARTIAL (needs openssl + python3)" });
+    println!("  • Vault GPG Crypto:    {}", if has_gpg { "READY" } else { "MISSING 'gpg'" });
+    println!("\nRun 'volt guide' for step-by-step build & usage instructions, or see docs/USER_MANUAL.md.");
+}
+
+fn handle_guide(topic: &str) -> Result<()> {
+    let t = topic.to_ascii_lowercase();
+    let show = |key: &str| t == "all" || t == key;
+
+    if !matches!(
+        t.as_str(),
+        "all" | "build" | "sandbox" | "podman" | "kvm" | "network" | "forensics" | "detonate"
+    ) {
+        bail!(
+            "Unknown guide topic '{}'. Choose one of: all | build | sandbox | podman | kvm | network | forensics | detonate",
+            topic
+        );
+    }
+
+    println!("⚡ VOLT Operator Guide & Help Menu (topic: {})\n", t);
+    if t == "all" {
+        println!("TIP: Launch the full interactive terminal UI anytime with:  volt tui\n");
+    }
+
+    if show("build") {
+        println!(
+            "=== 1. BUILD, INSTALL & SYSTEM CHECK ===
+  System packages (Debian/Ubuntu):
+    sudo apt install bubblewrap tcpdump podman xz-utils qemu-system-x86 qemu-utils openssl python3 gnupg
+  System packages (Arch Linux):
+    sudo pacman -S bubblewrap tcpdump podman xz qemu-full openssl python gnupg
+
+  Compile & Install:
+    cargo build --release                # Binary at target/release/volt
+    ./install.sh                         # Install to /usr/local/bin + profiles + setcap CAP_NET_RAW
+    PREFIX=$HOME/.local ./install.sh     # Non-root user install to ~/.local/bin
+    make help                            # View Makefile build/install/test targets
+
+  Verify readiness on this machine:
+    volt doctor\n"
+        );
+    }
+
+    if show("sandbox") {
+        println!(
+            "=== 2. SANDBOX BACKEND (Clean Pentest / Recon / OSINT Desk) ===
+  Best when: Running trusted host tools (/usr, /opt) against untrusted targets while blocking
+             ~/.ssh, ~/.gnupg, and host writes. Shares host kernel (do NOT use for live malware).
+
+  Commands:
+    volt init ENG-01 --profile laptop-dell --proxy socks5h://127.0.0.1:9050
+    volt start ENG-01                    # Launches bwrap + seccomp + PTY + PCAP + screenshots
+    volt start ENG-01 --headless         # Strips X11/Wayland/D-Bus/GPU sockets
+    volt start ENG-01 --ephemeral --timeout 300
+    volt join ENG-01                     # Attach additional synced terminal(s)
+    volt env ENG-01 --set TARGET=10.10.1.5\n"
+        );
+    }
+
+    if show("podman") {
+        println!(
+            "=== 3. PODMAN BACKEND (OCI Registries, .tar.xz Exports, GPU CDI) ===
+  Supports Docker Hub images, .tar.xz (`podman load`), rootfs .xz (`podman import`), and CDI GPUs.
+
+  Commands:
+    volt init ALP-01 --backend podman --image docker.io/alpine:latest --headless --ephemeral
+    volt init GPU-01 --backend podman --image ./kali.tar.xz --cdi nvidia.com/gpu=all --max-ram 4G
+    volt start ALP-01
+    volt join ALP-01 --cmd 'id && uname -a'\n"
+        );
+    }
+
+    if show("kvm") {
+        println!(
+            "=== 4. KVM/QEMU BACKEND (Full VM Isolation for Live Malware & Exploit Dev) ===
+  Runs full VM with bare-metal SMBIOS (0-3), kvm=off/-hypervisor, QCOW2 overlays, & QMP controls.
+
+  Commands:
+    volt init MAL-01 --backend kvm --image ./win10.qcow2 --vm-net sink --snapshot --ram 4G
+    volt start MAL-01 --vm-display vnc   # Connect with vncviewer or --vm-display gtk
+    volt memdump MAL-01 --label infected # Dump physical RAM ELF64 core via QMP (Volatility3)
+    volt screenshot MAL-01 --label gui   # Capture VM display via QMP screendump
+    volt snapshot create clean --case MAL-01
+    volt snapshot restore clean --case MAL-01\n"
+        );
+    }
+
+    if show("network") {
+        println!(
+            "=== 5. NETWORKING, PROXIES, FAKENET SINK & L2 SWITCHES ===
+  KVM `--vm-net` modes (repeatable for multi-NIC VMs):
+    none           Air-gapped (-nic none)
+    user           Default QEMU SLIRP NAT
+    proxy          Transparent L2/L3 VoltVmGateway -> ProxyManager (--proxy socks5h://...)
+                   No proxy config needed inside guest; writes live pcaps/vm_gateway.pcap!
+    sink           Offline FakeNet C2 trap: answers DNS (A/AAAA/TXT/MX), auto-terminates TLS on ANY port
+                   with SNI+JA3 capture, carves HTTP/HTTPS POST bodies, answers SMTP/FTP/IRC
+    switch:<name>  Rootless VM-only L2 virtual switch (persists across VMs; logs switch_<name>.pcap)
+    br:<bridge>    Host isolated bridge (create via: sudo volt switch create br0)
+    tap:<iface>    Existing host TAP interface
+
+  Switch Daemon Example:
+    volt switch start lab0 --pcap ./lab0.pcap
+    volt init VM1 --backend kvm --image ./a.qcow2 --vm-net switch:lab0
+    volt init VM2 --backend kvm --image ./b.qcow2 --vm-net switch:lab0\n"
+        );
+    }
+
+    if show("detonate") {
+        println!(
+            "=== 6. ONE-COMMAND AUTOMATED DETONATION & CASE DIFF ===
+  Runs init -> stage sample -> isolated execution -> PCAP/FakeNet -> triage -> MITRE/STIX -> reports -> seal:
+    volt detonate ./suspect.bin --backend sandbox --timeout 20
+    volt detonate ./suspect.exe --backend kvm --image ./win10.qcow2 --timeout 60 --yara ./rules.yar
+
+  Baseline Comparison:
+    volt diff CLEAN-BASE INFECTED-CASE
+    volt diff CLEAN-BASE INFECTED-CASE --json\n"
+        );
+    }
+
+    if show("forensics") {
+        println!(
+            "=== 7. TRIAGE, REPORTS, ENCRYPTION & VERIFICATION ===
+  Analyze artifacts, PE/ELF sections & imports, XOR/Base64 IOCs, PCAP JA3/beacons, & MITRE/STIX 2.1:
+    volt triage <CASE> [--yara <RULES>]
+    volt replay <CASE> --speed 2.0
+    volt report <CASE> --format html
+
+  Seal, Encrypt at Rest, Export & Independently Verify:
+    VOLT_PASSPHRASE='...' volt seal <CASE> --encrypt
+    volt export <CASE> --output <CASE>.volt
+    volt verify <CASE>.volt [--decrypt]
+    volt unseal <CASE>
+    volt shred <CASE> --yes\n"
+        );
+    }
+
+    println!("See docs/USER_MANUAL.md for full command reference, flag tables, and volt.toml configuration.");
     Ok(())
 }

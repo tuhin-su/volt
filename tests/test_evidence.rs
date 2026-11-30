@@ -707,8 +707,23 @@ fn test_preflight_backend_awareness_and_kvm_stealth() {
     use volt::sandbox::Preflight;
 
     let tmp = tempdir().unwrap();
-    // KVM preflight does not require bwrap
-    assert!(Preflight::check_safety_for_backend(tmp.path(), &BackendKind::Kvm).is_ok());
+    // KVM and Podman preflight must NOT require bwrap (passes if backend tools installed, else cites backend binary)
+    match Preflight::check_safety_for_backend(tmp.path(), &BackendKind::Kvm) {
+        Ok(()) => {}
+        Err(e) => {
+            let msg = e.to_string();
+            assert!(!msg.contains("bwrap"), "KVM preflight must not demand bwrap: {}", msg);
+            assert!(msg.contains("qemu"), "Unexpected KVM preflight error: {}", msg);
+        }
+    }
+    match Preflight::check_safety_for_backend(tmp.path(), &BackendKind::Podman) {
+        Ok(()) => {}
+        Err(e) => {
+            let msg = e.to_string();
+            assert!(!msg.contains("bwrap"), "Podman preflight must not demand bwrap: {}", msg);
+            assert!(msg.contains("podman"), "Unexpected Podman preflight error: {}", msg);
+        }
+    }
 
     let profile = HardwareProfile::dell_latitude();
     let mounts = volt::sandbox::SandboxMounts::prepare(tmp.path(), &profile).unwrap();
